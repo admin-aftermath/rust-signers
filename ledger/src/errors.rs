@@ -44,6 +44,9 @@ pub enum AppError {
     /// Invalid derivation path format
     InvalidDerivationPath(String),
 
+    /// The part of a key id after `@` is not an address prefix
+    InvalidKeyId(String),
+
     /// Blind signing not enabled
     BlindSigningNotEnabled,
 
@@ -102,6 +105,10 @@ impl fmt::Display for AppError {
                 f,
                 "Invalid derivation path '{path}': must be in format like 44'/784'/0'/0'/0'",
             ),
+            AppError::InvalidKeyId(key_id) => write!(
+                f,
+                "Invalid key id '{key_id}': the part after '@' must be at least 8 hex digits of the key's Sui address, as `keys` reports it",
+            ),
             AppError::BlindSigningNotEnabled => write!(f, "Blind signing must be enabled"),
             AppError::InvalidTransaction(msg) => write!(f, "Invalid transaction: {msg}"),
             AppError::SignatureFailed(msg) => write!(f, "Signature operation failed: {msg}"),
@@ -135,6 +142,7 @@ impl From<&AppError> for JsonRpcErrorObject {
                 }
             }
             AppError::InvalidDerivationPath(_)
+            | AppError::InvalidKeyId(_)
             | AppError::InvalidTransaction(_)
             | AppError::SerializationError(_) => JsonRpcErrorObject {
                 code: -32602,

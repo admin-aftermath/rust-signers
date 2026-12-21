@@ -74,6 +74,11 @@ pub(crate) fn handle_call(
             Ok(KeysResponse { keys }.into())
         }
         "sign" | "public_key" | "create_key" => {
+            let params = match (method, params) {
+                // The Sui CLI sends `public_key` its key id as a bare string.
+                ("public_key", Value::String(key_id)) => serde_json::json!({ "key_id": key_id }),
+                (_, params) => params,
+            };
             let serial = match params.get("key_id").and_then(Value::as_str) {
                 Some(key_id) => KeyId::parse(key_id)?.serial,
                 None => None,

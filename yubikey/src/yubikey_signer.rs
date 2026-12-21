@@ -931,6 +931,29 @@ mod tests {
     }
 
     #[test]
+    fn public_key_takes_its_key_id_as_a_bare_string() {
+        use crate::jsonrpc::handle_call;
+
+        // The shape the Sui CLI sends for `sui external-keys add-existing <key id>`. The reply
+        // carries the device-specific id, which is what the caller stores.
+        let mut one = vec![handler(111)];
+        let JsonRpcResult::PublicKeyResponse(key) =
+            handle_call(&mut one, "public_key", json!("1")).unwrap()
+        else {
+            panic!("Expected PublicKeyResponse");
+        };
+        assert_eq!(key.key_id, "111:1");
+
+        let mut two = vec![handler(111), handler(222)];
+        let JsonRpcResult::PublicKeyResponse(key) =
+            handle_call(&mut two, "public_key", json!("222:1")).unwrap()
+        else {
+            panic!("Expected PublicKeyResponse");
+        };
+        assert_eq!(key.key_id, "222:1");
+    }
+
+    #[test]
     fn a_bare_slot_needs_exactly_one_connected_device() {
         use crate::jsonrpc::handle_call;
 

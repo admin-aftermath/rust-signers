@@ -64,8 +64,11 @@ sui external-keys list-keys yubikey-signer
 # │ suiAddress│ 0x...                                                                                        │
 # ...
 
-sui external-keys add-existing [slot] yubikey-signer
+sui external-keys add-existing [key id] yubikey-signer
 ```
+
+`[key id]` is the `keyId` from `list-keys` (`<serial>:<slot>`), or just the slot number while one
+YubiKey is connected. Either way the key is stored under its `<serial>:<slot>` id.
 
 You can also ask Sui CLI to create a new key through the signer. YubiKey supports two explicit provision modes:
 

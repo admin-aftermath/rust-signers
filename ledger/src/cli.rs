@@ -118,8 +118,6 @@ pub async fn handle_request(
         "create_key" => Err(AppError::CreateKeyUnsupportedUseExisting),
         "sign_hashed" => Err(AppError::UnsupportedMethod("sign_hashed".to_string())),
         "sign" => {
-            let connections = ledger::get_connections(ledger_conn_type).await?;
-
             let args: SignParams = serde_json::from_value(params).map_err(|e| {
                 AppError::SerializationError(format!("Failed to deserialize sign params: {e}"))
             })?;
@@ -132,8 +130,9 @@ pub async fn handle_request(
                     "base64 encoded message to sign is required".to_string(),
                 ))
             } else {
+                let path = ledger::KeyId::parse(&args.key_id)?.path.to_string();
+                let connections = ledger::get_connections(ledger_conn_type).await?;
                 let mut ledger_conn = ledger::select_connection(connections, &args.key_id).await?;
-                let path = ledger::KeyId::parse(&args.key_id).path.to_string();
                 Ok(serde_json::to_value(
                     ledger::sign_transaction(path, &args.msg, &mut ledger_conn).await?,
                 )
@@ -151,7 +150,17 @@ pub async fn handle_request(
             let mut first_error = None;
             for mut ledger_conn in ledger::get_connections(ledger_conn_type).await? {
                 match device_keys(&mut ledger_conn.0).await {
-                    Ok(device_keys) => keys.extend(device_keys),
+                    // One device can be listed more than once; report each key once.
+                    Ok(device_keys) => {
+                        for key in device_keys {
+                            if !keys
+                                .iter()
+                                .any(|k: &PublicKeyResponse| k.key_id == key.key_id)
+                            {
+                                keys.push(key);
+                            }
+                        }
+                    }
                     Err(e) => {
                         first_error.get_or_insert(e);
                     }
@@ -167,15 +176,10 @@ pub async fn handle_request(
             })?)
         }
         "public_key" => {
+            let key_id = public_key_id(params)?;
+            let path = ledger::KeyId::parse(&key_id)?.path;
             let connections = ledger::get_connections(ledger_conn_type).await?;
-
-            let args = serde_json::from_value::<PublicKeyParams>(params).map_err(|e| {
-                AppError::SerializationError(format!(
-                    "Failed to deserialize public_key params: {e}"
-                ))
-            })?;
-            let mut ledger_conn = ledger::select_connection(connections, &args.key_id).await?;
-            let path = ledger::KeyId::parse(&args.key_id).path;
+            let mut ledger_conn = ledger::select_connection(connections, &key_id).await?;
             Ok(serde_json::to_value(ledger::with_device_key_id(
                 ledger::get_public_key(path, &mut ledger_conn.0).await?,
             ))
@@ -186,6 +190,21 @@ pub async fn handle_request(
             })?)
         }
         _ => Err(AppError::JsonRpcMethodNotFound(method.to_string())),
+    }
+}
+
+/// The key id a `public_key` request names. The Sui CLI sends it as a bare string
+/// (`"params": "<key id>"`); `{"key_id": "<key id>"}` is accepted as well.
+fn public_key_id(params: Value) -> AppResult<String> {
+    match params {
+        Value::String(key_id) => Ok(key_id),
+        params => serde_json::from_value::<PublicKeyParams>(params)
+            .map(|args| args.key_id)
+            .map_err(|e| {
+                AppError::SerializationError(format!(
+                    "Failed to deserialize public_key params: {e}"
+                ))
+            }),
     }
 }
 
@@ -215,4 +234,21 @@ pub fn read_json_line<R: BufRead>(mut buf_reader: R) -> Result<JsonRpcRequest, s
     let mut input = String::new();
     buf_reader.read_line(&mut input).unwrap();
     serde_json::from_str(&input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_takes_its_key_id_as_a_string_or_an_object() {
+        let key_id = "m/44'/784'/0'/0'/0'";
+        // The shape the Sui CLI sends for `sui external-keys add-existing <key id>`.
+        assert_eq!(public_key_id(json!(key_id)).unwrap(), key_id);
+        assert_eq!(public_key_id(json!({ "key_id": key_id })).unwrap(), key_id);
+        assert!(matches!(
+            public_key_id(json!(null)),
+            Err(AppError::SerializationError(_))
+        ));
+    }
 }

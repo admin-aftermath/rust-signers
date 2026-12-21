@@ -33,24 +33,33 @@ pub struct KeyId<'a> {
 const FINGERPRINT_LEN: usize = 8;
 
 impl<'a> KeyId<'a> {
-    pub fn parse(key_id: &'a str) -> Self {
-        match key_id.rsplit_once('@') {
-            Some((path, fingerprint)) => Self {
-                path,
-                fingerprint: Some(fingerprint),
-            },
-            None => Self {
+    /// Split a key id into its path and, when it has one, its fingerprint: at least
+    /// [`FINGERPRINT_LEN`] hex digits, with or without a leading `0x`.
+    pub fn parse(key_id: &'a str) -> Result<Self, AppError> {
+        let Some((path, fingerprint)) = key_id.rsplit_once('@') else {
+            return Ok(Self {
                 path: key_id,
                 fingerprint: None,
-            },
+            });
+        };
+        let fingerprint = fingerprint.strip_prefix("0x").unwrap_or(fingerprint);
+        // A Sui address is 64 hex digits; anything shorter than the reported prefix could match
+        // a device by chance.
+        if !(FINGERPRINT_LEN..=64).contains(&fingerprint.len())
+            || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::InvalidKeyId(key_id.to_string()));
         }
+        Ok(Self {
+            path,
+            fingerprint: Some(fingerprint),
+        })
     }
 
     /// Whether a key with this Sui address is the one the key id names.
     pub fn names(&self, sui_address: &str) -> bool {
         self.fingerprint.is_none_or(|fingerprint| {
-            !fingerprint.is_empty()
-                && address_hex(sui_address).starts_with(&fingerprint.to_ascii_lowercase())
+            address_hex(sui_address).starts_with(&fingerprint.to_ascii_lowercase())
         })
     }
 }
@@ -70,9 +79,22 @@ pub fn with_device_key_id(mut key: PublicKeyResponse) -> PublicKeyResponse {
     key
 }
 
+/// The Ledgers to use: those connected over USB, or, when there are none, those found over
+/// Bluetooth. Bluetooth is only scanned as a fallback so that a plugged-in Ledger is never held
+/// up by, or confused with, others in range. Local TCP listeners (the emulator's transport) are
+/// never looked for here: only [`ConnectionType::Tcp`] reaches one.
+async fn list_devices(provider: &mut LedgerProvider) -> Result<Vec<LedgerInfo>, AppError> {
+    let usb = provider.list(Filters::Hid).await?;
+    if !usb.is_empty() {
+        return Ok(usb);
+    }
+    // Bluetooth being off or unavailable just means there is nothing to find there.
+    Ok(provider.list(Filters::Ble).await.unwrap_or_default())
+}
+
 /// Connect to every Ledger that can be reached: the emulator for [`ConnectionType::Tcp`], and
-/// otherwise each connected device. Devices that cannot be opened are skipped; none at all is
-/// [`AppError::DeviceNotFound`].
+/// otherwise each Ledger [`list_devices`] finds. Devices that cannot be opened are skipped; none
+/// at all is [`AppError::DeviceNotFound`].
 pub async fn get_connections(
     connection_type: ConnectionType,
 ) -> Result<Vec<LedgerConnection>, AppError> {
@@ -88,7 +110,7 @@ pub async fn get_connections(
     // Give the provider worker thread time to initialize
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    let devices = provider.list(Filters::Any).await?;
+    let devices = list_devices(&mut provider).await?;
     let mut connections = Vec::with_capacity(devices.len());
     let mut first_error = None;
     for info in devices {
@@ -111,36 +133,67 @@ pub async fn get_connections(
 
 /// The connection to the Ledger holding the key `key_id` names.
 ///
-/// With a fingerprint, each device is asked (silently, nothing shows on its screen) for its key at
-/// the path, and the one whose address matches is used; a device that is locked or has no Sui app
-/// open cannot answer and is passed over. Without one, the only connected device is used, and
-/// more than one is an error rather than a guess.
+/// Each connected device is asked (silently, nothing shows on its screen) for its key at the
+/// path, and [`choose`] picks among the answers.
 pub async fn select_connection(
     connections: Vec<LedgerConnection>,
     key_id: &str,
 ) -> Result<LedgerConnection, AppError> {
-    let key = KeyId::parse(key_id);
+    let key = KeyId::parse(key_id)?;
     // Reject a malformed path up front, so it is not mistaken for a key that is not connected.
     build_bip32_key_payload(key.path)?;
 
-    if key.fingerprint.is_none() {
-        let count = connections.len();
-        let mut connections = connections.into_iter();
-        return match (connections.next(), count) {
-            (Some(connection), 1) => Ok(connection),
-            (None, _) => Err(AppError::DeviceNotFound),
-            _ => Err(AppError::MultipleDevices(count)),
-        };
+    let mut connections = connections;
+    let mut answers = Vec::with_capacity(connections.len());
+    for connection in &mut connections {
+        answers.push(
+            get_public_key(key.path, &mut connection.0)
+                .await
+                .map(|candidate| candidate.sui_address),
+        );
     }
+    let chosen = choose(&key, key_id, answers)?;
+    Ok(connections.swap_remove(chosen))
+}
 
-    for mut connection in connections {
-        if let Ok(candidate) = get_public_key(key.path, &mut connection.0).await
-            && key.names(&candidate.sui_address)
-        {
-            return Ok(connection);
+/// Which device holds the key `key` names, given each device's answer for its address at the
+/// key's path (an error when the device is locked or has no Sui app open).
+///
+/// With a fingerprint, the device whose address matches. Without one, the only device that
+/// answered; several distinct ones is an error rather than a guess. When no device fits and one
+/// could not answer, its error is returned, since it may be the one that holds the key; "not
+/// connected" is kept for when every connected device answered and none matched.
+fn choose(
+    key: &KeyId,
+    key_id: &str,
+    answers: Vec<Result<String, AppError>>,
+) -> Result<usize, AppError> {
+    let mut answered: Vec<(usize, String)> = Vec::new();
+    let mut first_error = None;
+    for (index, answer) in answers.into_iter().enumerate() {
+        match answer {
+            // One device can be listed more than once; the same key is the same device.
+            Ok(address) if answered.iter().any(|(_, seen)| *seen == address) => {}
+            Ok(address) => answered.push((index, address)),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Err(AppError::KeyNotConnected(key_id.to_string()))
+
+    if key.fingerprint.is_some() {
+        return match answered.iter().find(|(_, address)| key.names(address)) {
+            Some((index, _)) => Ok(*index),
+            None => {
+                Err(first_error.unwrap_or_else(|| AppError::KeyNotConnected(key_id.to_string())))
+            }
+        };
+    }
+    match answered.as_slice() {
+        [(index, _)] => Ok(*index),
+        [] => Err(first_error.unwrap_or(AppError::DeviceNotFound)),
+        several => Err(AppError::MultipleDevices(several.len())),
+    }
 }
 
 pub async fn get_connection(
@@ -157,7 +210,7 @@ pub async fn get_connection(
     // Give the provider worker thread time to initialize
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    let devices = provider.list(Filters::Any).await?;
+    let devices = list_devices(&mut provider).await?;
 
     if devices.is_empty() {
         return Err(AppError::DeviceNotFound);
@@ -387,15 +440,22 @@ mod tests {
     #[test]
     fn a_key_id_splits_into_path_and_fingerprint() {
         assert_eq!(
-            KeyId::parse("m/44'/784'/0'/0'/1'@5e93a736"),
+            KeyId::parse("m/44'/784'/0'/0'/1'@5e93a736").unwrap(),
             KeyId {
                 path: "m/44'/784'/0'/0'/1'",
                 fingerprint: Some("5e93a736"),
             }
         );
+        // A leading `0x` is tolerated.
+        assert_eq!(
+            KeyId::parse("m/44'/784'/0'/0'/1'@0x5e93a736")
+                .unwrap()
+                .fingerprint,
+            Some("5e93a736")
+        );
         // The bare path earlier versions issued names no device.
         assert_eq!(
-            KeyId::parse("m/44'/784'/0'/0'/1'"),
+            KeyId::parse("m/44'/784'/0'/0'/1'").unwrap(),
             KeyId {
                 path: "m/44'/784'/0'/0'/1'",
                 fingerprint: None,
@@ -404,16 +464,34 @@ mod tests {
     }
 
     #[test]
+    fn a_fingerprint_must_be_at_least_eight_hex_digits() {
+        let path = "m/44'/784'/0'/0'/0'";
+        for suffix in ["", "5", "5e93a73", "zzzzzzzz", "0x", "5e93a736 "] {
+            let key_id = format!("{path}@{suffix}");
+            assert!(
+                matches!(KeyId::parse(&key_id), Err(AppError::InvalidKeyId(id)) if id == key_id),
+                "{key_id}"
+            );
+        }
+        let too_long = format!("{path}@{}", "a".repeat(65));
+        assert!(KeyId::parse(&too_long).is_err());
+
+        let rpc: signer_types::JsonRpcErrorObject =
+            (&KeyId::parse(&format!("{path}@5")).unwrap_err()).into();
+        assert_eq!(rpc.code, -32602);
+    }
+
+    #[test]
     fn a_fingerprint_names_only_the_matching_address() {
         let path = "m/44'/784'/0'/0'/0'";
-        assert!(KeyId::parse(&format!("{path}@5e93a736")).names(ADDRESS));
-        assert!(KeyId::parse(&format!("{path}@5E93A736")).names(ADDRESS));
+        let parse = |suffix: &str| format!("{path}@{suffix}");
+        assert!(KeyId::parse(&parse("5e93a736")).unwrap().names(ADDRESS));
+        assert!(KeyId::parse(&parse("5E93A736")).unwrap().names(ADDRESS));
         // A longer prefix is fine, as long as it is a prefix.
-        assert!(KeyId::parse(&format!("{path}@5e93a736d04f")).names(ADDRESS));
-        assert!(!KeyId::parse(&format!("{path}@deadbeef")).names(ADDRESS));
-        assert!(!KeyId::parse(&format!("{path}@")).names(ADDRESS));
+        assert!(KeyId::parse(&parse("5e93a736d04f")).unwrap().names(ADDRESS));
+        assert!(!KeyId::parse(&parse("deadbeef")).unwrap().names(ADDRESS));
         // Without a fingerprint there is nothing to tell devices apart by.
-        assert!(KeyId::parse(path).names(ADDRESS));
+        assert!(KeyId::parse(path).unwrap().names(ADDRESS));
     }
 
     #[test]
@@ -421,8 +499,76 @@ mod tests {
         let reported = with_device_key_id(key("m/44'/784'/0'/0'/0'"));
         assert_eq!(reported.key_id, "m/44'/784'/0'/0'/0'@5e93a736");
 
-        let parsed = KeyId::parse(&reported.key_id);
+        let parsed = KeyId::parse(&reported.key_id).unwrap();
         assert_eq!(parsed.path, "m/44'/784'/0'/0'/0'");
         assert!(parsed.names(&reported.sui_address));
+    }
+
+    const OTHER: &str = "0xdeadbeef00000000000000000000000000000000000000000000000000000000";
+
+    fn pick(key_id: &str, answers: Vec<Result<&str, AppError>>) -> Result<usize, AppError> {
+        let answers = answers
+            .into_iter()
+            .map(|answer| answer.map(str::to_string))
+            .collect();
+        choose(&KeyId::parse(key_id).unwrap(), key_id, answers)
+    }
+
+    #[test]
+    fn a_fingerprint_picks_the_device_whose_address_matches() {
+        let key_id = "m/44'/784'/0'/0'/0'@5e93a736";
+        assert_eq!(pick(key_id, vec![Ok(OTHER), Ok(ADDRESS)]).unwrap(), 1);
+        // A device that cannot answer does not get in the way of the one that holds the key.
+        assert_eq!(
+            pick(key_id, vec![Err(AppError::DeviceTimeout), Ok(ADDRESS)]).unwrap(),
+            1
+        );
+        // Every device answered and none holds it: the key is not connected.
+        assert!(matches!(
+            pick(key_id, vec![Ok(OTHER)]),
+            Err(AppError::KeyNotConnected(id)) if id == key_id
+        ));
+        let rpc: signer_types::JsonRpcErrorObject =
+            (&pick(key_id, vec![Ok(OTHER)]).unwrap_err()).into();
+        assert_eq!(rpc.code, crate::errors::KEY_NOT_CONNECTED_ERROR_CODE);
+    }
+
+    #[test]
+    fn a_device_that_cannot_answer_is_not_reported_as_not_connected() {
+        // A locked Ledger may be the one holding the key: say why it could not answer.
+        let key_id = "m/44'/784'/0'/0'/0'@5e93a736";
+        assert!(matches!(
+            pick(key_id, vec![Err(AppError::DeviceTimeout)]),
+            Err(AppError::DeviceTimeout)
+        ));
+        assert!(matches!(
+            pick(key_id, vec![Ok(OTHER), Err(AppError::DeviceTimeout)]),
+            Err(AppError::DeviceTimeout)
+        ));
+        assert!(matches!(
+            pick("m/44'/784'/0'/0'/0'", vec![Err(AppError::DeviceTimeout)]),
+            Err(AppError::DeviceTimeout)
+        ));
+    }
+
+    #[test]
+    fn a_bare_path_needs_exactly_one_answering_device() {
+        let key_id = "m/44'/784'/0'/0'/0'";
+        assert_eq!(pick(key_id, vec![Ok(ADDRESS)]).unwrap(), 0);
+        // The same device listed twice is still one device.
+        assert_eq!(pick(key_id, vec![Ok(ADDRESS), Ok(ADDRESS)]).unwrap(), 0);
+        // An entry that cannot answer is not counted as a second Ledger.
+        assert_eq!(
+            pick(key_id, vec![Err(AppError::DeviceTimeout), Ok(ADDRESS)]).unwrap(),
+            1
+        );
+        let err = pick(key_id, vec![Ok(ADDRESS), Ok(OTHER)]).unwrap_err();
+        assert!(matches!(err, AppError::MultipleDevices(2)));
+        let rpc: signer_types::JsonRpcErrorObject = (&err).into();
+        assert_eq!(rpc.code, crate::errors::MULTIPLE_DEVICES_ERROR_CODE);
+        assert!(matches!(
+            pick(key_id, vec![]),
+            Err(AppError::DeviceNotFound)
+        ));
     }
 }
