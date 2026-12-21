@@ -40,11 +40,13 @@ Commands:
   call          JSON-RPC mode for integration with Sui CLI (reads from stdin)
   address       Prints the Sui Address for the key in the given slot (default R1)
   slot          Prints slot information
+  devices       Lists the connected YubiKeys and the keys on each
   help          Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --serial <SERIAL>  Serial number of the YubiKey to use. Required when more than one is connected
+  -h, --help             Print help
+  -V, --version          Print version
 ```
 
 `cargo run sign --data "<Base64 TX Bytes"` -> Must Generate key before on R1 Slot
@@ -94,6 +96,24 @@ sui client switch --address [sui-address]
 sui client transfer --object-id [object-id] --to [to address]
 # Touch your YubiKey to confirm
 ```
+
+## Multiple YubiKeys
+
+Any number of YubiKeys can be connected at once, on any USB port or hub. Each is identified by its
+serial number (printed on the device), so key ids take the form `<serial>:<slot>`, e.g.
+`12345678:1`:
+
+- `sui external-keys list-keys yubikey-signer` (the `keys` method) lists the keys of every
+  connected YubiKey, each under its `<serial>:<slot>` id.
+- Signing with a `<serial>:<slot>` key id uses that YubiKey, whichever others are connected. If it
+  is not connected the signer fails with error code `-32014`.
+- A bare slot such as `1`, the key id earlier versions issued, still works while exactly one
+  YubiKey is connected. With several connected it fails with error code `-32015` instead of
+  guessing; re-add the key under its `<serial>:<slot>` id to fix that.
+
+`yubikey-signer devices` prints the connected YubiKeys and their keys. The other subcommands
+(`generate-key`, `import`, `sign`, `address`, `slot`) take `--serial <SERIAL>` to choose a device
+when more than one is connected.
 
 ## Import a Key
 

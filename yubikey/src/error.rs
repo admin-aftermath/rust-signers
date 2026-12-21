@@ -1,6 +1,10 @@
 use signer_types::JsonRpcErrorObject;
 
 pub(crate) const PROVISION_MODE_NOT_SUPPORTED_ERROR_CODE: i64 = -32012;
+/// The key id names a YubiKey (by serial) that is not connected.
+pub(crate) const DEVICE_NOT_CONNECTED_ERROR_CODE: i64 = -32014;
+/// Several YubiKeys are connected and the key id does not say which one.
+pub(crate) const MULTIPLE_DEVICES_ERROR_CODE: i64 = -32015;
 
 #[derive(thiserror::Error, Debug)]
 pub enum AppError {
@@ -89,6 +93,17 @@ pub enum SignerError {
     #[error("Failed to derive keypair")]
     KeyDerivationFailed,
 
+    #[error("Invalid key id '{0}': expected <slot> or <serial>:<slot>")]
+    InvalidKeyId(String),
+
+    #[error("YubiKey {serial} is not connected (connected: {connected})")]
+    DeviceNotConnected { serial: u32, connected: String },
+
+    #[error(
+        "Multiple YubiKeys are connected ({connected}); name one with a <serial>:<slot> key id or --serial"
+    )]
+    MultipleDevices { connected: String },
+
     #[error(transparent)]
     YubiKey(#[from] yubikey::Error),
 }
@@ -153,6 +168,9 @@ impl From<&SignerError> for JsonRpcErrorObject {
             SignerError::InvalidDerivationPath(_) => -32602,
             SignerError::InvalidMnemonic => -32602,
             SignerError::KeyDerivationFailed => -32011,
+            SignerError::InvalidKeyId(_) => -32602,
+            SignerError::DeviceNotConnected { .. } => DEVICE_NOT_CONNECTED_ERROR_CODE,
+            SignerError::MultipleDevices { .. } => MULTIPLE_DEVICES_ERROR_CODE,
             SignerError::YubiKey(_) => -32603,
         };
 

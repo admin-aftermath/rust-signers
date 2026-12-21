@@ -5,7 +5,7 @@ mod yubikey_signer;
 use crate::error::{AppError, SignerError};
 use crate::jsonrpc::return_error;
 use crate::yubikey_handler::device::RealSmartCard;
-use crate::yubikey_handler::SmartCard;
+use crate::yubikey_handler::YubiKeyHandler;
 use crate::yubikey_signer::{Cli, Commands};
 use clap::Parser;
 
@@ -22,7 +22,7 @@ fn main() {
 }
 
 fn run(cli: Cli, is_jsonrpc_call: bool) -> Result<(), AppError> {
-    let device = match build_device() {
+    let handlers = match build_handlers(yubikey_signer::is_verbose(&cli)) {
         Ok(d) => d,
         Err(e) if is_jsonrpc_call => {
             return_error((&AppError::YubikeyUnavailable).into(), None);
@@ -30,11 +30,21 @@ fn run(cli: Cli, is_jsonrpc_call: bool) -> Result<(), AppError> {
         }
         Err(e) => return Err(e),
     };
-    yubikey_signer::execute(cli, device)
+    yubikey_signer::execute_with_devices(cli, handlers)
 }
 
-fn build_device() -> Result<Box<dyn SmartCard>, AppError> {
-    Ok(Box::new(RealSmartCard::new()?))
+/// A handler for every connected YubiKey; none connected is an error.
+fn build_handlers(verbose: bool) -> Result<Vec<YubiKeyHandler>, AppError> {
+    let devices = RealSmartCard::connected()?;
+    if devices.is_empty() {
+        return Err(SignerError::YubiKey(yubikey::Error::NotFound).into());
+    }
+    Ok(devices
+        .into_iter()
+        .map(|(serial, device)| {
+            YubiKeyHandler::new_with_device(Box::new(device), verbose).with_serial(serial)
+        })
+        .collect())
 }
 
 fn exit_code(kind: ExitKind) -> i32 {

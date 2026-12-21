@@ -112,6 +112,80 @@ pub fn parse_slot(slot: &str) -> Result<SlotId, SignerError> {
     Ok(SlotId::Retired(slot_id))
 }
 
+/// A key id as the JSON-RPC protocol carries it: `<serial>:<slot>` names a slot on one specific
+/// YubiKey, so any number of them can be connected at once. A bare `<slot>` (the form older
+/// versions issued) names no device and only resolves while exactly one YubiKey is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyId {
+    pub serial: Option<u32>,
+    pub slot: SlotId,
+}
+
+impl KeyId {
+    pub fn parse(key_id: &str) -> Result<Self, SignerError> {
+        let Some((serial, slot)) = key_id.split_once(':') else {
+            return Ok(Self {
+                serial: None,
+                slot: parse_slot(key_id)?,
+            });
+        };
+        let serial = serial
+            .parse()
+            .map_err(|_| SignerError::InvalidKeyId(key_id.to_string()))?;
+        Ok(Self {
+            serial: Some(serial),
+            slot: parse_slot(slot)?,
+        })
+    }
+}
+
+/// The retired-slot number (`1`-`20`) as it appears in a key id.
+pub fn slot_number(slot: SlotId) -> String {
+    format!("{:?}", slot)
+        .replace("Retired(R", "")
+        .replace(")", "")
+}
+
+/// Pick the connected YubiKey to operate on. With a `serial`, the device carrying it; without one,
+/// the only connected device — more than one is ambiguous and an error rather than a guess.
+pub fn select_device(
+    handlers: &mut [YubiKeyHandler],
+    serial: Option<u32>,
+) -> Result<&mut YubiKeyHandler, SignerError> {
+    let connected = || {
+        handlers
+            .iter()
+            .map(|handler| {
+                handler
+                    .serial()
+                    .map_or_else(|| "unknown".to_string(), |serial| serial.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match serial {
+        Some(serial) => {
+            let Some(index) = handlers
+                .iter()
+                .position(|handler| handler.serial() == Some(serial))
+            else {
+                return Err(SignerError::DeviceNotConnected {
+                    serial,
+                    connected: connected(),
+                });
+            };
+            Ok(&mut handlers[index])
+        }
+        None => match handlers.len() {
+            0 => Err(SignerError::YubiKey(yubikey::Error::NotFound)),
+            1 => Ok(&mut handlers[0]),
+            _ => Err(SignerError::MultipleDevices {
+                connected: connected(),
+            }),
+        },
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;

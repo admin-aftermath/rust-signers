@@ -1,4 +1,4 @@
-use super::{DeviceMetadata, GeneratedKeyInfo, SmartCard};
+use super::{slot_number, DeviceMetadata, GeneratedKeyInfo, SmartCard};
 
 use crate::error::SignerError;
 use fastcrypto::encoding::{Base64, Encoding, Hex};
@@ -11,6 +11,7 @@ use sui_types::crypto::SignatureScheme;
 use sui_types::transaction::TransactionData;
 use tracing::info;
 use yubikey::piv::{generate, sign_data, AlgorithmId, RetiredSlotId, SlotId};
+use yubikey::reader::Context;
 use yubikey::{MgmKey, PinPolicy, TouchPolicy, YubiKey};
 
 pub struct RealSmartCard {
@@ -18,10 +19,20 @@ pub struct RealSmartCard {
 }
 
 impl RealSmartCard {
-    pub fn new() -> Result<Self, SignerError> {
-        Ok(Self {
-            device: YubiKey::open()?,
-        })
+    /// Every YubiKey connected right now, with its serial number, ordered by serial.
+    ///
+    /// Unlike [`YubiKey::open`], which refuses to choose when it finds more than one device, this
+    /// opens all of them so the caller can address each by serial. Readers that are not a YubiKey,
+    /// or that another program holds exclusively, are skipped.
+    pub fn connected() -> Result<Vec<(u32, Self)>, SignerError> {
+        let mut readers = Context::open()?;
+        let mut devices: Vec<(u32, Self)> = readers
+            .iter()?
+            .filter_map(|reader| reader.open().ok())
+            .map(|device| (device.serial().0, Self { device }))
+            .collect();
+        devices.sort_by_key(|(serial, _)| *serial);
+        Ok(devices)
     }
 }
 
@@ -114,6 +125,8 @@ impl SmartCard for RealSmartCard {
 
 pub struct YubiKeyHandler {
     device: Box<dyn SmartCard>,
+    /// The device's serial number. Key ids it reports are `<serial>:<slot>` when known.
+    serial: Option<u32>,
     verbose: bool,
 }
 
@@ -152,7 +165,21 @@ fn slot_description(slot: SlotId) -> &'static str {
 
 impl YubiKeyHandler {
     pub fn new_with_device(device: Box<dyn SmartCard>, verbose: bool) -> Self {
-        Self { device, verbose }
+        Self {
+            device,
+            serial: None,
+            verbose,
+        }
+    }
+
+    /// Record the device's serial number, so its key ids name the device.
+    pub fn with_serial(mut self, serial: u32) -> Self {
+        self.serial = Some(serial);
+        self
+    }
+
+    pub fn serial(&self) -> Option<u32> {
+        self.serial
     }
     pub fn import_key(
         &mut self,
@@ -279,9 +306,10 @@ impl YubiKeyHandler {
         suiaddress_hash.update(sui_pk);
         let sui_address = suiaddress_hash.finalize().digest;
 
-        let key_id = format!("{:?}", slot)
-            .replace("Retired(R", "")
-            .replace(")", "");
+        let key_id = match self.serial {
+            Some(serial) => format!("{serial}:{}", slot_number(slot)),
+            None => slot_number(slot),
+        };
 
         let public_key_b64 = Base64::encode(pk_bytes);
 

@@ -1,5 +1,9 @@
 use crate::jsonrpc::process_call_command;
-use crate::yubikey_handler::{parse_slot, resolve_pin, SmartCard, YubiKeyHandler};
+#[cfg(test)]
+use crate::yubikey_handler::SmartCard;
+use crate::yubikey_handler::{
+    from_slot_input, parse_slot, resolve_pin, select_device, YubiKeyHandler,
+};
 use clap::{Args, Parser, Subcommand};
 use signer_types::PublicKey;
 use std::io;
@@ -24,6 +28,11 @@ use zeroize::ZeroizeOnDrop;
 )]
 #[command(propagate_version = true)]
 pub struct Cli {
+    /// Serial number of the YubiKey to use. Required when more than one is connected (see
+    /// `devices`); ignored by `call`, whose key ids name the device.
+    #[arg(long, global = true)]
+    pub serial: Option<u32>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -42,6 +51,8 @@ pub enum Commands {
     Address(AddressArgs),
     /// Prints slot information
     Slot(SlotArgs),
+    /// Lists the connected YubiKeys and the keys on each
+    Devices,
 }
 
 #[derive(Args, Clone, ZeroizeOnDrop)]
@@ -117,11 +128,34 @@ pub struct GenKeyArgs {
     pub force: bool,
 }
 
-pub fn execute(cli: Cli, device: Box<dyn SmartCard>) -> Result<(), AppError> {
-    // Determine verbosity based on command
-    let verbose = !matches!(&cli.command, Commands::Call);
+/// Whether a command prints progress for a human; `call` speaks JSON-RPC only.
+pub fn is_verbose(cli: &Cli) -> bool {
+    !matches!(&cli.command, Commands::Call)
+}
 
-    let mut handler = YubiKeyHandler::new_with_device(device, verbose);
+/// Run `cli` against a single device.
+#[cfg(test)]
+pub fn execute(cli: Cli, device: Box<dyn SmartCard>) -> Result<(), AppError> {
+    let handler = YubiKeyHandler::new_with_device(device, is_verbose(&cli));
+    execute_with_devices(cli, vec![handler])
+}
+
+/// Run `cli` against the connected YubiKeys. `call` and `devices` address all of them; every other
+/// command works on one, chosen by `--serial` or by being the only one connected.
+pub fn execute_with_devices(cli: Cli, mut handlers: Vec<YubiKeyHandler>) -> Result<(), AppError> {
+    match &cli.command {
+        Commands::Call => {
+            let buf_reader = io::BufReader::new(io::stdin());
+            return process_call_command(&mut handlers, buf_reader);
+        }
+        Commands::Devices => {
+            list_devices(&mut handlers);
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let handler = select_device(&mut handlers, cli.serial)?;
 
     match &cli.command {
         Commands::GenerateKey(gen_key_args) => {
@@ -201,11 +235,7 @@ pub fn execute(cli: Cli, device: Box<dyn SmartCard>) -> Result<(), AppError> {
             let _ = handler.sign_transaction(slot, data, &pin);
             Ok(())
         }
-        Commands::Call => {
-            let reader = io::stdin();
-            let buf_reader = io::BufReader::new(reader);
-            process_call_command(&mut handler, buf_reader)
-        }
+        Commands::Call | Commands::Devices => unreachable!("handled above"),
         Commands::Slot(slot_args) => {
             let slot = parse_slot(&slot_args.slot)?;
             let response = handler.get_public_key(slot)?;
@@ -228,6 +258,30 @@ pub fn execute(cli: Cli, device: Box<dyn SmartCard>) -> Result<(), AppError> {
             let response = handler.get_public_key(slot)?;
             println!("{}", response.sui_address);
             Ok(())
+        }
+    }
+}
+
+/// Print each connected YubiKey's serial and the key id and Sui address of every occupied slot.
+fn list_devices(handlers: &mut [YubiKeyHandler]) {
+    for handler in handlers {
+        match handler.serial() {
+            Some(serial) => println!("YubiKey {serial}"),
+            None => println!("YubiKey"),
+        }
+        let keys: Vec<_> = (1..=20)
+            .filter_map(|slot| from_slot_input(slot).ok())
+            .filter_map(|slot| {
+                handler
+                    .get_public_key(yubikey::piv::SlotId::Retired(slot))
+                    .ok()
+            })
+            .collect();
+        if keys.is_empty() {
+            println!("  no keys");
+        }
+        for key in keys {
+            println!("  {}  {}", key.key_id, key.sui_address);
         }
     }
 }
@@ -297,6 +351,7 @@ mod tests {
         }); // Used for existence check or logging
 
         let cli = Cli {
+            serial: None,
             command: Commands::GenerateKey(GenKeyArgs {
                 slot: "1".to_string(),
                 mgmt_key: None,
@@ -361,6 +416,7 @@ mod tests {
             });
 
         let cli = Cli {
+            serial: None,
             command: Commands::Sign(SignArgs {
                 data: tx_base64,
                 pin: Some("123456".to_string()),
@@ -509,6 +565,7 @@ mod tests {
         let mock_device = MockSmartCard::new();
         // Slot "99" is invalid
         let cli = Cli {
+            serial: None,
             command: Commands::GenerateKey(GenKeyArgs {
                 slot: "99".to_string(),
                 mgmt_key: None,
@@ -521,6 +578,7 @@ mod tests {
 
         let mock_device2 = MockSmartCard::new();
         let cli_sign = Cli {
+            serial: None,
             command: Commands::Sign(SignArgs {
                 data: "dummy".to_string(),
                 pin: None,
@@ -563,7 +621,7 @@ mod tests {
         let cursor = io::Cursor::new(input);
 
         // We can capture stdout if we really want to check the output, but for now we check it returns Ok
-        let result = process_call_command(&mut handler, cursor);
+        let result = process_call_command(std::slice::from_mut(&mut handler), cursor);
         assert!(result.is_ok());
     }
     #[test]
@@ -579,6 +637,7 @@ mod tests {
             });
 
         let cli = Cli {
+            serial: None,
             command: Commands::Address(AddressArgs {
                 slot: "1".to_string(),
             }),
@@ -775,6 +834,7 @@ mod tests {
         let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
         let cli = Cli {
+            serial: None,
             command: Commands::Import(ImportArgs {
                 words: mnemonic.to_string(),
                 slot: "1".to_string(),
@@ -788,5 +848,123 @@ mod tests {
         };
 
         execute(cli, Box::new(mock_device)).unwrap();
+    }
+
+    /// A mock YubiKey with `VALID_PUBKEY` in slot 1 and nothing elsewhere.
+    fn device_with_slot_1() -> MockSmartCard {
+        let mut device = MockSmartCard::new();
+        device.expect_metadata().returning(|slot| {
+            if slot == SlotId::Retired(RetiredSlotId::R1) {
+                Ok(DeviceMetadata {
+                    public_key: VALID_PUBKEY.to_vec(),
+                })
+            } else {
+                Err(SignerError::NoPublicKey)
+            }
+        });
+        device
+    }
+
+    fn handler(serial: u32) -> YubiKeyHandler {
+        YubiKeyHandler::new_with_device(Box::new(device_with_slot_1()), false).with_serial(serial)
+    }
+
+    #[test]
+    fn key_ids_parse_with_and_without_a_serial() {
+        use crate::yubikey_handler::KeyId;
+
+        let slot = SlotId::Retired(RetiredSlotId::R3);
+        assert_eq!(KeyId::parse("3").unwrap(), KeyId { serial: None, slot });
+        assert_eq!(
+            KeyId::parse("12345678:3").unwrap(),
+            KeyId {
+                serial: Some(12345678),
+                slot
+            }
+        );
+        assert_eq!(
+            KeyId::parse("abc:3").unwrap_err(),
+            SignerError::InvalidKeyId("abc:3".to_string())
+        );
+        assert_eq!(
+            KeyId::parse("12345678:21").unwrap_err(),
+            SignerError::InvalidSlotNumber
+        );
+    }
+
+    #[test]
+    fn keys_lists_every_connected_device_with_its_serial() {
+        use crate::jsonrpc::handle_call;
+
+        let mut handlers = vec![handler(111), handler(222)];
+        let JsonRpcResult::KeysResponse(response) =
+            handle_call(&mut handlers, "keys", json!(null)).unwrap()
+        else {
+            panic!("Expected KeysResponse");
+        };
+        let key_ids: Vec<_> = response
+            .keys
+            .iter()
+            .map(|key| key.key_id.as_str())
+            .collect();
+        assert_eq!(key_ids, ["111:1", "222:1"]);
+    }
+
+    #[test]
+    fn a_key_id_with_a_serial_reaches_that_device() {
+        use crate::jsonrpc::handle_call;
+
+        let mut handlers = vec![handler(111), handler(222)];
+        let JsonRpcResult::PublicKeyResponse(key) =
+            handle_call(&mut handlers, "public_key", json!({ "key_id": "222:1" })).unwrap()
+        else {
+            panic!("Expected PublicKeyResponse");
+        };
+        assert_eq!(key.key_id, "222:1");
+
+        let err =
+            handle_call(&mut handlers, "public_key", json!({ "key_id": "333:1" })).unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Signer(SignerError::DeviceNotConnected { serial: 333, .. })
+        ));
+    }
+
+    #[test]
+    fn a_bare_slot_needs_exactly_one_connected_device() {
+        use crate::jsonrpc::handle_call;
+
+        // One device: the bare slot older keystores hold still resolves.
+        let mut one = vec![handler(111)];
+        assert!(handle_call(&mut one, "public_key", json!({ "key_id": "1" })).is_ok());
+
+        // Two devices: refusing beats guessing which one was meant.
+        let mut two = vec![handler(111), handler(222)];
+        let err = handle_call(&mut two, "public_key", json!({ "key_id": "1" })).unwrap_err();
+        let AppError::Signer(SignerError::MultipleDevices { connected }) = err else {
+            panic!("Expected MultipleDevices");
+        };
+        assert_eq!(connected, "111, 222");
+    }
+
+    #[test]
+    fn the_serial_option_picks_the_device_for_cli_commands() {
+        let cli = |serial| Cli {
+            serial,
+            command: Commands::Address(AddressArgs {
+                slot: "1".to_string(),
+            }),
+        };
+        let handlers = || vec![handler(111), handler(222)];
+
+        execute_with_devices(cli(Some(222)), handlers()).unwrap();
+        assert!(matches!(
+            execute_with_devices(cli(None), handlers()).unwrap_err(),
+            AppError::Signer(SignerError::MultipleDevices { .. })
+        ));
+        assert!(matches!(
+            execute_with_devices(cli(Some(333)), handlers()).unwrap_err(),
+            AppError::Signer(SignerError::DeviceNotConnected { serial: 333, .. })
+        ));
     }
 }

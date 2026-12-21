@@ -1,5 +1,5 @@
 use crate::error::{AppError, SignerError};
-use crate::yubikey_handler::{from_slot_input, parse_slot, resolve_pin, YubiKeyHandler};
+use crate::yubikey_handler::{from_slot_input, resolve_pin, select_device, KeyId, YubiKeyHandler};
 use crate::yubikey_signer::secp256r1_key_bytes;
 use bip39::{Language, Mnemonic, MnemonicType, Seed};
 use serde_json::{to_value, Value};
@@ -11,7 +11,7 @@ use yubikey::piv::SlotId;
 use yubikey::{PinPolicy, TouchPolicy};
 
 pub(crate) fn process_call_command<R: BufRead>(
-    handler: &mut YubiKeyHandler,
+    handlers: &mut [YubiKeyHandler],
     buf_reader: R,
 ) -> Result<(), AppError> {
     let JsonRpcRequest {
@@ -37,7 +37,7 @@ pub(crate) fn process_call_command<R: BufRead>(
         return Err(error);
     }
 
-    match handle_request(handler, &method, params) {
+    match handle_call(handlers, &method, params) {
         Ok(result) => {
             let response = JsonRpcSuccess {
                 jsonrpc: "2.0".to_string(),
@@ -54,6 +54,36 @@ pub(crate) fn process_call_command<R: BufRead>(
     }
 }
 
+/// Route a request to the connected YubiKey(s) it concerns: `keys` lists every device's keys, and
+/// every other method goes to the one device its `key_id` names (see [`KeyId`]).
+pub(crate) fn handle_call(
+    handlers: &mut [YubiKeyHandler],
+    method: &str,
+    params: Value,
+) -> Result<JsonRpcResult, AppError> {
+    match method {
+        "keys" => {
+            let mut keys = vec![];
+            for handler in handlers {
+                if let JsonRpcResult::KeysResponse(response) =
+                    handle_request(handler, method, Value::Null)?
+                {
+                    keys.extend(response.keys);
+                }
+            }
+            Ok(KeysResponse { keys }.into())
+        }
+        "sign" | "public_key" | "create_key" => {
+            let serial = match params.get("key_id").and_then(Value::as_str) {
+                Some(key_id) => KeyId::parse(key_id)?.serial,
+                None => None,
+            };
+            handle_request(select_device(handlers, serial)?, method, params)
+        }
+        _ => Err(AppError::JsonRpcInvalidMethod),
+    }
+}
+
 pub(crate) fn handle_request(
     handler: &mut YubiKeyHandler,
     method: &str,
@@ -66,7 +96,7 @@ pub(crate) fn handle_request(
                     target: "SignParams",
                     source: e,
                 })?;
-            let slot = parse_slot(&args.key_id)?;
+            let slot = KeyId::parse(&args.key_id)?.slot;
 
             let pin = resolve_pin(None)?;
             let signature = handler.sign_transaction(slot, &args.msg, &pin)?;
@@ -91,7 +121,7 @@ pub(crate) fn handle_request(
                     target: "PublicKeyParams",
                     source: e,
                 })?;
-            let slot = parse_slot(&args.key_id)?;
+            let slot = KeyId::parse(&args.key_id)?.slot;
             Ok(handler.get_public_key(slot)?.into())
         }
         "create_key" => {
