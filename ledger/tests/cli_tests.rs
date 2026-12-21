@@ -13,7 +13,7 @@ use signer_types::CREATE_KEY_UNSUPPORTED_USE_EXISTING_ERROR_CODE;
 // first key in the hardcoded seed "abandon abandon abandon ..." given to the speculos emulator
 fn first_key() -> serde_json::Value {
     json![{
-        "key_id": get_derivation_path(0),
+        "key_id": format!("{}@5e93a736", get_derivation_path(0)),
         "public_key": {
             "Ed25519": "kAtNge7Oo98vdLFCAMT0zz9Jr6ynpjT/0s9v+Cva7PI="
         },
@@ -74,7 +74,7 @@ async fn test_cli_keys() {
 
     assert_eq!(
         json![{
-        "key_id": get_derivation_path(0),
+        "key_id": format!("{}@5e93a736", get_derivation_path(0)),
         "public_key": {
             "Ed25519": "kAtNge7Oo98vdLFCAMT0zz9Jr6ynpjT/0s9v+Cva7PI="
         },

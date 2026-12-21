@@ -118,7 +118,7 @@ pub async fn handle_request(
         "create_key" => Err(AppError::CreateKeyUnsupportedUseExisting),
         "sign_hashed" => Err(AppError::UnsupportedMethod("sign_hashed".to_string())),
         "sign" => {
-            let mut ledger_conn = ledger::get_connection(ledger_conn_type).await?;
+            let connections = ledger::get_connections(ledger_conn_type).await?;
 
             let args: SignParams = serde_json::from_value(params).map_err(|e| {
                 AppError::SerializationError(format!("Failed to deserialize sign params: {e}"))
@@ -132,8 +132,10 @@ pub async fn handle_request(
                     "base64 encoded message to sign is required".to_string(),
                 ))
             } else {
+                let mut ledger_conn = ledger::select_connection(connections, &args.key_id).await?;
+                let path = ledger::KeyId::parse(&args.key_id).path.to_string();
                 Ok(serde_json::to_value(
-                    ledger::sign_transaction(args.key_id, &args.msg, &mut ledger_conn).await?,
+                    ledger::sign_transaction(path, &args.msg, &mut ledger_conn).await?,
                 )
                 .map_err(|e| {
                     AppError::SerializationError(format!(
@@ -143,29 +145,40 @@ pub async fn handle_request(
             }
         }
         "keys" => {
-            let mut ledger_conn = ledger::get_connection(ledger_conn_type).await?;
-
+            // Every connected Ledger's keys. A device that cannot answer (locked, or no Sui app
+            // open) is left out; its error is only reported when no device answered at all.
             let mut keys = vec![];
-            for i in 0..10 {
-                let derivation_path = get_derivation_path(i);
-
-                keys.push(ledger::get_public_key(&derivation_path, &mut ledger_conn.0).await?)
+            let mut first_error = None;
+            for mut ledger_conn in ledger::get_connections(ledger_conn_type).await? {
+                match device_keys(&mut ledger_conn.0).await {
+                    Ok(device_keys) => keys.extend(device_keys),
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
+                }
+            }
+            if keys.is_empty()
+                && let Some(e) = first_error
+            {
+                return Err(e);
             }
             Ok(serde_json::to_value(KeysResponse { keys }).map_err(|e| {
                 AppError::SerializationError(format!("Failed to serialize keys response: {e}"))
             })?)
         }
         "public_key" => {
-            let mut ledger_conn = ledger::get_connection(ledger_conn_type).await?;
+            let connections = ledger::get_connections(ledger_conn_type).await?;
 
             let args = serde_json::from_value::<PublicKeyParams>(params).map_err(|e| {
                 AppError::SerializationError(format!(
                     "Failed to deserialize public_key params: {e}"
                 ))
             })?;
-            Ok(serde_json::to_value(
-                ledger::get_public_key(&args.key_id, &mut ledger_conn.0).await?,
-            )
+            let mut ledger_conn = ledger::select_connection(connections, &args.key_id).await?;
+            let path = ledger::KeyId::parse(&args.key_id).path;
+            Ok(serde_json::to_value(ledger::with_device_key_id(
+                ledger::get_public_key(path, &mut ledger_conn.0).await?,
+            ))
             .map_err(|e| {
                 AppError::SerializationError(format!(
                     "Failed to serialize public key response: {e}"
@@ -174,6 +187,17 @@ pub async fn handle_request(
         }
         _ => Err(AppError::JsonRpcMethodNotFound(method.to_string())),
     }
+}
+
+/// The first ten keys of one Ledger, each with its device-specific key id.
+async fn device_keys(ledger: &mut ledger_lib::LedgerHandle) -> AppResult<Vec<PublicKeyResponse>> {
+    let mut keys = vec![];
+    for i in 0..10 {
+        let derivation_path = get_derivation_path(i);
+        let key = ledger::get_public_key(&derivation_path, ledger).await?;
+        keys.push(ledger::with_device_key_id(key));
+    }
+    Ok(keys)
 }
 
 pub fn return_error(error: JsonRpcErrorObject, id: u64) {

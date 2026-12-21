@@ -17,6 +17,132 @@ pub enum ConnectionType {
     Tcp(u16),
 }
 
+/// A key id as the JSON-RPC protocol carries it.
+///
+/// Every Ledger derives keys along the same paths, so a path alone cannot say which device holds a
+/// key. `<path>@<address prefix>` adds the leading hex digits of the key's Sui address: the signer
+/// asks each connected Ledger for its key at `path` and uses the one whose address matches. A bare
+/// `<path>` (the form older versions issued) only resolves while exactly one Ledger is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyId<'a> {
+    pub path: &'a str,
+    pub fingerprint: Option<&'a str>,
+}
+
+/// How many hex digits of the Sui address a reported key id carries.
+const FINGERPRINT_LEN: usize = 8;
+
+impl<'a> KeyId<'a> {
+    pub fn parse(key_id: &'a str) -> Self {
+        match key_id.rsplit_once('@') {
+            Some((path, fingerprint)) => Self {
+                path,
+                fingerprint: Some(fingerprint),
+            },
+            None => Self {
+                path: key_id,
+                fingerprint: None,
+            },
+        }
+    }
+
+    /// Whether a key with this Sui address is the one the key id names.
+    pub fn names(&self, sui_address: &str) -> bool {
+        self.fingerprint.is_none_or(|fingerprint| {
+            !fingerprint.is_empty()
+                && address_hex(sui_address).starts_with(&fingerprint.to_ascii_lowercase())
+        })
+    }
+}
+
+fn address_hex(sui_address: &str) -> String {
+    sui_address
+        .strip_prefix("0x")
+        .unwrap_or(sui_address)
+        .to_ascii_lowercase()
+}
+
+/// Rewrite a key's id from its bare path to the device-specific `<path>@<address prefix>` form.
+pub fn with_device_key_id(mut key: PublicKeyResponse) -> PublicKeyResponse {
+    let address = address_hex(&key.sui_address);
+    let fingerprint = &address[..FINGERPRINT_LEN.min(address.len())];
+    key.key_id = format!("{}@{fingerprint}", key.key_id);
+    key
+}
+
+/// Connect to every Ledger that can be reached: the emulator for [`ConnectionType::Tcp`], and
+/// otherwise each connected device. Devices that cannot be opened are skipped; none at all is
+/// [`AppError::DeviceNotFound`].
+pub async fn get_connections(
+    connection_type: ConnectionType,
+) -> Result<Vec<LedgerConnection>, AppError> {
+    if let ConnectionType::Tcp(port) = connection_type {
+        let connection = get_tcp_connection(port).await.map_err(|_| {
+            AppError::DeviceConnection("Failed to connect to Ledger device over TCP".to_string())
+        })?;
+        return Ok(vec![connection]);
+    }
+
+    let mut provider = LedgerProvider::init().await;
+
+    // Give the provider worker thread time to initialize
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let devices = provider.list(Filters::Any).await?;
+    let mut connections = Vec::with_capacity(devices.len());
+    let mut first_error = None;
+    for info in devices {
+        match provider.connect(info.clone()).await {
+            Ok(ledger) => connections.push((ledger, info)),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+
+    match (connections.is_empty(), first_error) {
+        (false, _) => Ok(connections),
+        (true, Some(e)) => Err(AppError::DeviceConnection(format!(
+            "Failed to connect to Ledger device: {e}"
+        ))),
+        (true, None) => Err(AppError::DeviceNotFound),
+    }
+}
+
+/// The connection to the Ledger holding the key `key_id` names.
+///
+/// With a fingerprint, each device is asked (silently, nothing shows on its screen) for its key at
+/// the path, and the one whose address matches is used; a device that is locked or has no Sui app
+/// open cannot answer and is passed over. Without one, the only connected device is used, and
+/// more than one is an error rather than a guess.
+pub async fn select_connection(
+    connections: Vec<LedgerConnection>,
+    key_id: &str,
+) -> Result<LedgerConnection, AppError> {
+    let key = KeyId::parse(key_id);
+    // Reject a malformed path up front, so it is not mistaken for a key that is not connected.
+    build_bip32_key_payload(key.path)?;
+
+    if key.fingerprint.is_none() {
+        let count = connections.len();
+        let mut connections = connections.into_iter();
+        return match (connections.next(), count) {
+            (Some(connection), 1) => Ok(connection),
+            (None, _) => Err(AppError::DeviceNotFound),
+            _ => Err(AppError::MultipleDevices(count)),
+        };
+    }
+
+    for mut connection in connections {
+        if let Ok(candidate) = get_public_key(key.path, &mut connection.0).await
+            && key.names(&candidate.sui_address)
+        {
+            return Ok(connection);
+        }
+    }
+    Err(AppError::KeyNotConnected(key_id.to_string()))
+}
+
 pub async fn get_connection(
     connection_type: ConnectionType,
 ) -> Result<(LedgerHandle, ledger_lib::LedgerInfo), AppError> {
@@ -242,4 +368,61 @@ pub async fn get_device_info(connection: &mut LedgerConnection) -> Result<Device
     };
 
     Ok(device_info_response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDRESS: &str = "0x5e93a736d04fbb25737aa40bee40171ef79f65fae833749e3c089fe7cc2161f1";
+
+    fn key(key_id: &str) -> PublicKeyResponse {
+        PublicKeyResponse {
+            key_id: key_id.to_string(),
+            public_key: PublicKey::Ed25519(String::new()),
+            sui_address: ADDRESS.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_key_id_splits_into_path_and_fingerprint() {
+        assert_eq!(
+            KeyId::parse("m/44'/784'/0'/0'/1'@5e93a736"),
+            KeyId {
+                path: "m/44'/784'/0'/0'/1'",
+                fingerprint: Some("5e93a736"),
+            }
+        );
+        // The bare path earlier versions issued names no device.
+        assert_eq!(
+            KeyId::parse("m/44'/784'/0'/0'/1'"),
+            KeyId {
+                path: "m/44'/784'/0'/0'/1'",
+                fingerprint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_names_only_the_matching_address() {
+        let path = "m/44'/784'/0'/0'/0'";
+        assert!(KeyId::parse(&format!("{path}@5e93a736")).names(ADDRESS));
+        assert!(KeyId::parse(&format!("{path}@5E93A736")).names(ADDRESS));
+        // A longer prefix is fine, as long as it is a prefix.
+        assert!(KeyId::parse(&format!("{path}@5e93a736d04f")).names(ADDRESS));
+        assert!(!KeyId::parse(&format!("{path}@deadbeef")).names(ADDRESS));
+        assert!(!KeyId::parse(&format!("{path}@")).names(ADDRESS));
+        // Without a fingerprint there is nothing to tell devices apart by.
+        assert!(KeyId::parse(path).names(ADDRESS));
+    }
+
+    #[test]
+    fn a_reported_key_id_round_trips() {
+        let reported = with_device_key_id(key("m/44'/784'/0'/0'/0'"));
+        assert_eq!(reported.key_id, "m/44'/784'/0'/0'/0'@5e93a736");
+
+        let parsed = KeyId::parse(&reported.key_id);
+        assert_eq!(parsed.path, "m/44'/784'/0'/0'/0'");
+        assert!(parsed.names(&reported.sui_address));
+    }
 }

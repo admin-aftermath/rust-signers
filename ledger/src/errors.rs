@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use signer_types::{CREATE_KEY_UNSUPPORTED_USE_EXISTING_ERROR_CODE, JsonRpcErrorObject};
 use std::fmt;
 
+/// The key id names a key that no connected Ledger holds.
+pub const KEY_NOT_CONNECTED_ERROR_CODE: i64 = -32014;
+/// Several Ledgers are connected and the key id does not say which one holds the key.
+pub const MULTIPLE_DEVICES_ERROR_CODE: i64 = -32015;
+
 /// Custom error type for the Ledger Signer application
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "details")]
@@ -20,6 +25,12 @@ pub enum AppError {
 
     /// Ledger device not found
     DeviceNotFound,
+
+    /// No connected Ledger holds the key a key id names
+    KeyNotConnected(String),
+
+    /// Several Ledgers are connected and the key id does not say which one holds the key
+    MultipleDevices(usize),
 
     /// Ledger app not open or wrong app
     WrongApp(String),
@@ -73,6 +84,14 @@ impl fmt::Display for AppError {
                 f,
                 "No Ledger devices found. Please ensure your Ledger is connected and unlocked"
             ),
+            AppError::KeyNotConnected(key_id) => write!(
+                f,
+                "No connected Ledger holds key {key_id}. Please ensure the right Ledger is connected and unlocked, with the Sui app open"
+            ),
+            AppError::MultipleDevices(count) => write!(
+                f,
+                "{count} Ledgers are connected and the key id does not say which one to use; use the <path>@<address prefix> key id that `keys` reports"
+            ),
             AppError::WrongApp(msg) => write!(f, "Wrong Ledger app: {msg}"),
             AppError::DeviceTimeout => write!(
                 f,
@@ -119,6 +138,14 @@ impl From<&AppError> for JsonRpcErrorObject {
             | AppError::InvalidTransaction(_)
             | AppError::SerializationError(_) => JsonRpcErrorObject {
                 code: -32602,
+                message: err.to_string(),
+            },
+            AppError::KeyNotConnected(_) => JsonRpcErrorObject {
+                code: KEY_NOT_CONNECTED_ERROR_CODE,
+                message: err.to_string(),
+            },
+            AppError::MultipleDevices(_) => JsonRpcErrorObject {
+                code: MULTIPLE_DEVICES_ERROR_CODE,
                 message: err.to_string(),
             },
             _ => JsonRpcErrorObject {
