@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use signer_types::{CREATE_KEY_UNSUPPORTED_USE_EXISTING_ERROR_CODE, JsonRpcErrorObject};
 use std::fmt;
 
-/// The key id names a key that no connected Ledger holds.
+/// The key id names a key that no connected Ledger holds, or no Ledger is connected at all.
 pub const KEY_NOT_CONNECTED_ERROR_CODE: i64 = -32014;
-/// Several Ledgers are connected and the key id does not say which one holds the key.
+/// More than one Ledger was found and the key id does not say which one holds the key.
 pub const MULTIPLE_DEVICES_ERROR_CODE: i64 = -32015;
 
 /// Custom error type for the Ledger Signer application
@@ -29,8 +29,19 @@ pub enum AppError {
     /// No connected Ledger holds the key a key id names
     KeyNotConnected(String),
 
-    /// Several Ledgers are connected and the key id does not say which one holds the key
-    MultipleDevices(usize),
+    /// More than one Ledger was found, counting any that is locked or could not be opened, and the
+    /// key id does not say which one holds the key
+    MultipleDevices,
+
+    /// The exchange with the device failed, so nothing shows that a usable Ledger is there. A
+    /// device that replies, with whatever status, is reported as another error.
+    NoResponse(String),
+
+    /// Device is locked
+    DeviceLocked,
+
+    /// Finding a Ledger and reading its keys took too long
+    DiscoveryTimeout(u64),
 
     /// Ledger app not open or wrong app
     WrongApp(String),
@@ -91,9 +102,20 @@ impl fmt::Display for AppError {
                 f,
                 "No connected Ledger holds key {key_id}. Please ensure the right Ledger is connected and unlocked, with the Sui app open"
             ),
-            AppError::MultipleDevices(count) => write!(
+            AppError::MultipleDevices => write!(
                 f,
-                "{count} Ledgers are connected and the key id does not say which one to use; use the <path>@<address prefix> key id that `keys` reports"
+                "More than one Ledger was found (one that is locked, does not have the Sui app open or could not be opened counts too) and the key id does not say which one to use; use the <path>@<address prefix> key id that `keys` reports"
+            ),
+            AppError::NoResponse(msg) => write!(f, "No response from Ledger: {msg}"),
+            AppError::DeviceLocked => {
+                write!(
+                    f,
+                    "The Ledger is locked. Please unlock it and open the Sui app"
+                )
+            }
+            AppError::DiscoveryTimeout(seconds) => write!(
+                f,
+                "Finding a Ledger and reading its keys did not finish within {seconds} seconds. If it is connected over Bluetooth, please ensure it is in range and unlocked with the Sui app open, or connect it over USB"
             ),
             AppError::WrongApp(msg) => write!(f, "Wrong Ledger app: {msg}"),
             AppError::DeviceTimeout => write!(
@@ -148,11 +170,11 @@ impl From<&AppError> for JsonRpcErrorObject {
                 code: -32602,
                 message: err.to_string(),
             },
-            AppError::KeyNotConnected(_) => JsonRpcErrorObject {
+            AppError::KeyNotConnected(_) | AppError::DeviceNotFound => JsonRpcErrorObject {
                 code: KEY_NOT_CONNECTED_ERROR_CODE,
                 message: err.to_string(),
             },
-            AppError::MultipleDevices(_) => JsonRpcErrorObject {
+            AppError::MultipleDevices => JsonRpcErrorObject {
                 code: MULTIPLE_DEVICES_ERROR_CODE,
                 message: err.to_string(),
             },
@@ -181,7 +203,7 @@ impl From<anyhow::Error> for AppError {
 impl From<ledger_lib::Error> for AppError {
     fn from(err: ledger_lib::Error) -> Self {
         match &err {
-            ledger_lib::Error::Hid(_) => AppError::DeviceNotFound,
+            ledger_lib::Error::Hid(_) => AppError::DeviceConnection(err.to_string()),
             ledger_lib::Error::Tcp(_) => AppError::DeviceConnection(err.to_string()),
             ledger_lib::Error::Ble(_) => AppError::DeviceConnection(err.to_string()),
             ledger_lib::Error::UnknownModel(model) => {
@@ -226,6 +248,7 @@ impl From<std::num::ParseIntError> for AppError {
 pub fn apdu_status_to_error(status: u16) -> AppError {
     let (status, message) = match status {
         0x9000 => return AppError::Internal("Success status passed as error".to_string()),
+        0x5515 => return AppError::DeviceLocked,
         0x6802 => (
             status,
             "Invalid command or parameters. Please ensure the Sui app is open and unlocked",
@@ -322,6 +345,16 @@ mod tests {
         let rpc_error: JsonRpcErrorObject =
             (&AppError::JsonRpcMethodNotFound("bad_method".to_string())).into();
         assert_eq!(rpc_error.code, -32601);
+
+        let code = |error: AppError| JsonRpcErrorObject::from(&error).code;
+        assert_eq!(code(AppError::DeviceNotFound), KEY_NOT_CONNECTED_ERROR_CODE);
+        assert_eq!(code(AppError::MultipleDevices), MULTIPLE_DEVICES_ERROR_CODE);
+        assert_eq!(code(AppError::DeviceLocked), -32603);
+        assert_eq!(code(AppError::NoResponse("timeout".to_string())), -32603);
+        assert_eq!(code(AppError::DiscoveryTimeout(1)), -32603);
+        // A failing USB stack is not the same as nothing being connected.
+        let hid = ledger_lib::Error::Hid(std::io::Error::other("denied").into());
+        assert_eq!(code(hid.into()), -32603);
     }
 
     #[test]

@@ -37,13 +37,13 @@ Then run:
 sui external-keys list-keys ledger-signer
 # ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 # │ ╭───────────┬────────────────────────────────────────────────────────────────────────────────────────────╮ │
-# │ │ keyId     │  **m/44'/784'/0'/0'/0'**                                                                       │ │
+# │ │ keyId     │  **m/44'/784'/0'/0'/0'@9776b332**                                                              │ │
 # │ │ isIndexed │  false                                                                                     │ │
 # │ │ key       │ ╭─────────────────┬──────────────────────────────────────────────────────────────────────╮ │ │
 # │ │           │ │ alias           │                                                                      │ │ │
 # │ │           │ │ suiAddress      │  **0x9776b3322d1df8ff5ff573b8f8389cea550e16a6a8e3ce6c9ed9950a81a40b0e**  │ │ │
 # ...
-sui external-keys add-existing "m/44'/784'/0'/0'/0'" ledger-signer
+sui external-keys add-existing "m/44'/784'/0'/0'/0'@9776b332" ledger-signer
 # OR
 sui external-keys generate ledger-signer
 ```
@@ -64,13 +64,17 @@ the first eight hex digits of the key's Sui address:
   not have the Sui app open, cannot answer and is left out.
 - Signing with such a key id asks each connected Ledger for its key at that path (nothing is shown
   on the device) and signs on the one whose address matches. If every connected Ledger answers
-  and none matches, the signer fails with error code `-32014`. If one could not answer (locked,
-  or no Sui app open) it may be the one holding the key, so its error is reported instead.
+  and none matches, or no Ledger is connected at all, the signer fails with error code `-32014`.
+  If one could not answer (locked, no Sui app open, or in use by another program) it may be the one
+  holding the key, so its error is reported instead.
 - The address prefix must be at least eight hex digits; anything else is rejected as an invalid
   key id (`-32602`).
 - A bare path such as `m/44'/784'/0'/0'/0'`, the key id earlier versions issued, still works while
-  exactly one Ledger answers. With several answering it fails with error code `-32015`
-  instead of guessing; re-add the key under its `<path>@<address prefix>` id to fix that.
+  exactly one Ledger is connected. With several it fails with error code `-32015` instead of
+  guessing, even if all but one are locked or cannot be opened; re-add the key under its
+  `<path>@<address prefix>` id to fix that. Sui CLI gives a key a new alias each time it is added.
+- Over Bluetooth, finding the Ledgers, connecting to them and reading their keys may take 12 seconds
+  in all, after which the request fails. Confirming a transaction on the device is not timed by this.
 
 ## Use the Key
 

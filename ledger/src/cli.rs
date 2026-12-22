@@ -1,6 +1,5 @@
 use crate::errors::{AppError, AppResult};
 use crate::ledger;
-use crate::path::get_derivation_path;
 use crate::types::*;
 use serde_json::{Value, json};
 use signer_types::JsonRpcErrorObject;
@@ -132,7 +131,7 @@ pub async fn handle_request(
             } else {
                 let path = ledger::KeyId::parse(&args.key_id)?.path.to_string();
                 let connections = ledger::get_connections(ledger_conn_type).await?;
-                let mut ledger_conn = ledger::select_connection(connections, &args.key_id).await?;
+                let (mut ledger_conn, _) = connections.select(&args.key_id).await?;
                 Ok(serde_json::to_value(
                     ledger::sign_transaction(path, &args.msg, &mut ledger_conn).await?,
                 )
@@ -144,50 +143,26 @@ pub async fn handle_request(
             }
         }
         "keys" => {
-            // Every connected Ledger's keys. A device that cannot answer (locked, or no Sui app
-            // open) is left out; its error is only reported when no device answered at all.
-            let mut keys = vec![];
-            let mut first_error = None;
-            for mut ledger_conn in ledger::get_connections(ledger_conn_type).await? {
-                match device_keys(&mut ledger_conn.0).await {
-                    // One device can be listed more than once; report each key once.
-                    Ok(device_keys) => {
-                        for key in device_keys {
-                            if !keys
-                                .iter()
-                                .any(|k: &PublicKeyResponse| k.key_id == key.key_id)
-                            {
-                                keys.push(key);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                    }
-                }
-            }
-            if keys.is_empty()
-                && let Some(e) = first_error
-            {
-                return Err(e);
-            }
+            let keys = ledger::get_connections(ledger_conn_type)
+                .await?
+                .keys()
+                .await?;
             Ok(serde_json::to_value(KeysResponse { keys }).map_err(|e| {
                 AppError::SerializationError(format!("Failed to serialize keys response: {e}"))
             })?)
         }
         "public_key" => {
             let key_id = public_key_id(params)?;
-            let path = ledger::KeyId::parse(&key_id)?.path;
+            ledger::KeyId::parse(&key_id)?;
             let connections = ledger::get_connections(ledger_conn_type).await?;
-            let mut ledger_conn = ledger::select_connection(connections, &key_id).await?;
-            Ok(serde_json::to_value(ledger::with_device_key_id(
-                ledger::get_public_key(path, &mut ledger_conn.0).await?,
-            ))
-            .map_err(|e| {
-                AppError::SerializationError(format!(
-                    "Failed to serialize public key response: {e}"
-                ))
-            })?)
+            let (_, key) = connections.select(&key_id).await?;
+            Ok(
+                serde_json::to_value(ledger::with_device_key_id(key)).map_err(|e| {
+                    AppError::SerializationError(format!(
+                        "Failed to serialize public key response: {e}"
+                    ))
+                })?,
+            )
         }
         _ => Err(AppError::JsonRpcMethodNotFound(method.to_string())),
     }
@@ -206,17 +181,6 @@ fn public_key_id(params: Value) -> AppResult<String> {
                 ))
             }),
     }
-}
-
-/// The first ten keys of one Ledger, each with its device-specific key id.
-async fn device_keys(ledger: &mut ledger_lib::LedgerHandle) -> AppResult<Vec<PublicKeyResponse>> {
-    let mut keys = vec![];
-    for i in 0..10 {
-        let derivation_path = get_derivation_path(i);
-        let key = ledger::get_public_key(&derivation_path, ledger).await?;
-        keys.push(ledger::with_device_key_id(key));
-    }
-    Ok(keys)
 }
 
 pub fn return_error(error: JsonRpcErrorObject, id: u64) {

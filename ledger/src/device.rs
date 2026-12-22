@@ -40,6 +40,34 @@ pub trait SuiDevice {
     ) -> AppResult<Vec<u8>>;
 }
 
+/// The error a device's reply reports, if any. Whatever it says, a device that replied is present;
+/// only a failed exchange is [`AppError::NoResponse`].
+fn reply_error(rv: &[u8]) -> Option<AppError> {
+    if rv == [0x6e, 0x00] || rv == [0x6e, 0x01] {
+        return Some(AppError::WrongApp(
+            "Ledger: Sui App is not open".to_string(),
+        ));
+    }
+
+    if rv == [0x55, 0x15] {
+        return Some(AppError::DeviceLocked);
+    }
+
+    if rv == [0x00, 0x08] {
+        return Some(AppError::BlindSigningNotEnabled);
+    }
+
+    if rv.len() < 3 {
+        return Some(AppError::DeviceConnection(format!(
+            "Unknown response from Ledger: {}",
+            hex::encode(rv)
+        )));
+    }
+
+    let status = u16::from_be_bytes([rv[rv.len() - 2], rv[rv.len() - 1]]);
+    (status != 0x9000).then(|| apdu_status_to_error(status))
+}
+
 impl SuiDevice for LedgerHandle {
     async fn send_chunks(
         &mut self,
@@ -99,36 +127,12 @@ impl SuiDevice for LedgerHandle {
 
         loop {
             let rv = self.exchange_apdu(cla, ins, p1, p2, &payload).await?;
-            if rv == [0x6e, 0x00] || rv == [0x6e, 0x01] {
-                return Err(AppError::WrongApp(
-                    "Ledger: Sui App is not open".to_string(),
-                ));
-            }
-
-            if rv == [0x55, 0x15] {
-                return Err(AppError::InvalidDerivationPath(
-                    "Ledger: device is locked".to_string(),
-                ));
-            }
-
-            if rv == [0x00, 0x08] {
-                return Err(AppError::BlindSigningNotEnabled);
-            }
-
-            if rv.len() < 3 {
-                return Err(AppError::DeviceConnection(format!(
-                    "Unknown response from Ledger: {}",
-                    hex::encode(&rv)
-                )));
+            if let Some(error) = reply_error(&rv) {
+                return Err(error);
             }
 
             let rv_instruction = rv[0];
             let rv_payload = &rv[1..rv.len() - 2];
-            let status = u16::from_be_bytes([rv[rv.len() - 2], rv[rv.len() - 1]]);
-
-            if status != 0x9000 {
-                return Err(apdu_status_to_error(status));
-            }
 
             match rv_instruction {
                 x if x == LedgerToHost::ResultAccumulating as u8 => {
@@ -189,7 +193,7 @@ impl SuiDevice for LedgerHandle {
 
         self.exchange(&apdu, timeout)
             .await
-            .map_err(|e| AppError::DeviceConnection(format!("Ledger exchange error: {e}")))
+            .map_err(|e| AppError::NoResponse(e.to_string()))
     }
 
     async fn sui_get_version(&mut self) -> AppResult<(u8, u8, u8)> {
@@ -219,5 +223,41 @@ impl SuiDevice for LedgerHandle {
             .send_chunks(SUI_APP_CLA, ins, 0x00, 0x00, vec![path_payload])
             .await?;
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_maps_to_the_error_its_status_reports() {
+        assert!(matches!(
+            reply_error(&[0x55, 0x15]),
+            Some(AppError::DeviceLocked)
+        ));
+        for wrong_app in [[0x6e, 0x00], [0x6e, 0x01]] {
+            assert!(matches!(
+                reply_error(&wrong_app),
+                Some(AppError::WrongApp(_))
+            ));
+        }
+        assert!(matches!(
+            reply_error(&[0x00, 0x08]),
+            Some(AppError::BlindSigningNotEnabled)
+        ));
+        assert!(matches!(
+            reply_error(&[0x01, 0x69, 0x85]),
+            Some(AppError::UserRejected)
+        ));
+        assert!(reply_error(&[0x01, 0x90, 0x00]).is_none());
+    }
+
+    #[test]
+    fn an_unknown_status_is_still_a_reply() {
+        for reply in [&[][..], &[0x12, 0x34], &[0x01, 0x12, 0x34]] {
+            let error = reply_error(reply).unwrap();
+            assert!(!matches!(error, AppError::NoResponse(_)), "{error}");
+        }
     }
 }
