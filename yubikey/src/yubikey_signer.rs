@@ -1,4 +1,3 @@
-use crate::jsonrpc::process_call_command;
 #[cfg(test)]
 use crate::yubikey_handler::SmartCard;
 use crate::yubikey_handler::{
@@ -6,7 +5,6 @@ use crate::yubikey_handler::{
 };
 use clap::{Args, Parser, Subcommand};
 use signer_types::PublicKey;
-use std::io;
 
 use crate::error::{AppError, SignerError};
 use sui_types::crypto::{KeypairTraits as KeyPair, SuiKeyPair, ToFromBytes};
@@ -140,19 +138,13 @@ pub fn execute(cli: Cli, device: Box<dyn SmartCard>) -> Result<(), AppError> {
     execute_with_devices(cli, vec![handler])
 }
 
-/// Run `cli` against the connected YubiKeys. `call` and `devices` address all of them; every other
-/// command works on one, chosen by `--serial` or by being the only one connected.
+/// Run any `cli` command but `call` (see [`crate::jsonrpc`]) against the connected YubiKeys.
+/// `devices` addresses all of them; every other command works on one, chosen by `--serial` or by
+/// being the only one connected.
 pub fn execute_with_devices(cli: Cli, mut handlers: Vec<YubiKeyHandler>) -> Result<(), AppError> {
-    match &cli.command {
-        Commands::Call => {
-            let buf_reader = io::BufReader::new(io::stdin());
-            return process_call_command(&mut handlers, buf_reader);
-        }
-        Commands::Devices => {
-            list_devices(&mut handlers);
-            return Ok(());
-        }
-        _ => {}
+    if matches!(&cli.command, Commands::Devices) {
+        list_devices(&mut handlers);
+        return Ok(());
     }
 
     let handler = select_device(&mut handlers, cli.serial)?;
@@ -235,7 +227,7 @@ pub fn execute_with_devices(cli: Cli, mut handlers: Vec<YubiKeyHandler>) -> Resu
             let _ = handler.sign_transaction(slot, data, &pin);
             Ok(())
         }
-        Commands::Call | Commands::Devices => unreachable!("handled above"),
+        Commands::Call | Commands::Devices => unreachable!("handled earlier"),
         Commands::Slot(slot_args) => {
             let slot = parse_slot(&slot_args.slot)?;
             let response = handler.get_public_key(slot)?;
@@ -303,6 +295,7 @@ mod tests {
     use mockall::predicate::*;
     use serde_json::json;
     use signer_types::{CreateKeyParams, JsonRpcResult, ProvisionMode};
+    use std::io;
     use yubikey::piv::{AlgorithmId, RetiredSlotId, SlotId};
     use yubikey::{PinPolicy, TouchPolicy};
 
@@ -541,7 +534,6 @@ mod tests {
                 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x20, 0x01, 0x01, 0x01, 0x01,
                 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-                0x01, 0x01,
             ])
         });
 
@@ -603,7 +595,7 @@ mod tests {
                 })
             });
 
-        let mut handler = YubiKeyHandler::new_with_device(Box::new(mock_device), false);
+        let handler = YubiKeyHandler::new_with_device(Box::new(mock_device), false);
 
         // Prepare input: a valid JSON-RPC request for "public_key"
         let input_json = json!({
@@ -620,9 +612,11 @@ mod tests {
         let input = format!("{}\n", input_json);
         let cursor = io::Cursor::new(input);
 
-        // We can capture stdout if we really want to check the output, but for now we check it returns Ok
-        let result = process_call_command(std::slice::from_mut(&mut handler), cursor);
-        assert!(result.is_ok());
+        let mut out = vec![];
+        process_call_command(|| Ok(vec![handler]), cursor, &mut out).unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["key_id"], "1");
     }
     #[test]
     fn test_execute_address() {
@@ -691,7 +685,7 @@ mod tests {
                         public_key: VALID_PUBKEY.to_vec(),
                     })
                 } else {
-                    Err(SignerError::SignatureFailed)
+                    Err(SignerError::YubiKey(yubikey::Error::GenericError))
                 }
             });
 
@@ -755,7 +749,7 @@ mod tests {
                         public_key: VALID_PUBKEY.to_vec(),
                     })
                 } else {
-                    Err(SignerError::SignatureFailed)
+                    Err(SignerError::YubiKey(yubikey::Error::GenericError))
                 }
             });
 
@@ -989,5 +983,81 @@ mod tests {
             execute_with_devices(cli(Some(333)), handlers()).unwrap_err(),
             AppError::Signer(SignerError::DeviceNotConnected { serial: 333, .. })
         ));
+    }
+
+    /// The one reply to `request`, with whatever `open_devices` finds connected.
+    fn call(
+        open_devices: impl FnOnce() -> Result<Vec<YubiKeyHandler>, AppError>,
+        request: &str,
+    ) -> serde_json::Value {
+        let mut out = vec![];
+        let _ = process_call_command(open_devices, io::Cursor::new(request), &mut out);
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn a_request_is_answered_under_its_id_with_no_device_connected() {
+        for (method, params) in [
+            ("keys", json!(null)),
+            ("public_key", json!("111:1")),
+            ("create_key", json!({ "mode": "non-recoverable" })),
+            ("sign", json!({ "key_id": "111:1", "msg": "" })),
+        ] {
+            let request = json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": 7 })
+                .to_string();
+            let reply = call(|| Err(SignerError::NoDevices.into()), &request);
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["error"]["code"], -32014);
+            assert_eq!(
+                reply["error"]["message"],
+                "No YubiKey is connected, or it is in use by another program"
+            );
+        }
+    }
+
+    #[test]
+    fn a_smart_card_failure_is_not_reported_as_not_connected() {
+        let request = r#"{"jsonrpc":"2.0","method":"keys","params":null,"id":7}"#;
+        let failure = SignerError::YubiKey(yubikey::Error::PcscError { inner: None });
+        let reply = call(|| Err(failure.into()), request);
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -32603);
+        assert_eq!(reply["error"]["message"], "PC/SC error");
+    }
+
+    #[test]
+    fn a_malformed_request_opens_no_device() {
+        for (request, code, id) in [
+            ("not json", -32602, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","method":"","params":null,"id":7}"#,
+                -32600,
+                json!(7),
+            ),
+        ] {
+            let reply = call(|| panic!("no device should be opened"), request);
+            assert_eq!(reply["error"]["code"], code);
+            assert_eq!(reply["id"], id);
+        }
+    }
+
+    #[test]
+    fn a_missing_device_is_described_with_and_without_others_connected() {
+        use crate::yubikey_handler::select_device;
+
+        let message = |handlers: &mut [YubiKeyHandler]| {
+            let error = select_device(handlers, Some(333)).err().unwrap();
+            let rpc: signer_types::JsonRpcErrorObject = (&error).into();
+            assert_eq!(rpc.code, -32014);
+            rpc.message
+        };
+        assert_eq!(
+            message(&mut [handler(111), handler(222)]),
+            "YubiKey 333 is not connected, or in use by another program (connected: 111, 222)"
+        );
+        assert_eq!(
+            message(&mut []),
+            "No YubiKey is connected, or it is in use by another program"
+        );
     }
 }

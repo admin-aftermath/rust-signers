@@ -109,10 +109,20 @@ serial number (printed on the device), so key ids take the form `<serial>:<slot>
 - `sui external-keys list-keys yubikey-signer` (the `keys` method) lists the keys of every
   connected YubiKey, each under its `<serial>:<slot>` id.
 - Signing with a `<serial>:<slot>` key id uses that YubiKey, whichever others are connected. If it
-  is not connected the signer fails with error code `-32014`.
+  is not connected, or another program is using it, the signer fails with error code `-32014`. The
+  same code is returned when no YubiKey is connected at all.
 - A bare slot such as `1`, the key id earlier versions issued, still works while exactly one
   YubiKey is connected. With several connected it fails with error code `-32015` instead of
-  guessing; re-add the key under its `<serial>:<slot>` id to fix that.
+  guessing; re-add the key under its `<serial>:<slot>` id to fix that. Sui CLI gives a key a new
+  alias each time it is added.
+- `sui external-keys generate yubikey-signer` has no way to name a YubiKey, so with several connected
+  it fails with error code `-32015`. Create the key with `yubikey-signer` and then add it, here for
+  slot 1 of YubiKey `12345678`:
+
+  ```bash
+  yubikey-signer --serial 12345678 generate-key --slot 1
+  sui external-keys add-existing 12345678:1 yubikey-signer
+  ```
 
 `yubikey-signer devices` prints the connected YubiKeys and their keys. The other subcommands
 (`generate-key`, `import`, `sign`, `address`, `slot`) take `--serial <SERIAL>` to choose a device

@@ -1,7 +1,7 @@
 use signer_types::JsonRpcErrorObject;
 
 pub(crate) const PROVISION_MODE_NOT_SUPPORTED_ERROR_CODE: i64 = -32012;
-/// The key id names a YubiKey (by serial) that is not connected.
+/// The key id names a YubiKey (by serial) that is not connected, or none is connected at all.
 pub(crate) const DEVICE_NOT_CONNECTED_ERROR_CODE: i64 = -32014;
 /// Several YubiKeys are connected and the key id does not say which one.
 pub(crate) const MULTIPLE_DEVICES_ERROR_CODE: i64 = -32015;
@@ -31,9 +31,6 @@ pub enum AppError {
 
     #[error("Recovery phrase reveal is only supported for recoverable mode")]
     PhraseRevealRequiresRecoverable,
-
-    #[error("YubiKey Device unavailable")]
-    YubikeyUnavailable,
 
     #[error("Serde Error: {0}")]
     SerdeError(#[from] serde_json::Error),
@@ -96,7 +93,12 @@ pub enum SignerError {
     #[error("Invalid key id '{0}': expected <slot> or <serial>:<slot>")]
     InvalidKeyId(String),
 
-    #[error("YubiKey {serial} is not connected (connected: {connected})")]
+    #[error("No YubiKey is connected, or it is in use by another program")]
+    NoDevices,
+
+    #[error(
+        "YubiKey {serial} is not connected, or in use by another program (connected: {connected})"
+    )]
     DeviceNotConnected { serial: u32, connected: String },
 
     #[error(
@@ -142,10 +144,6 @@ impl From<&AppError> for JsonRpcErrorObject {
                 code: -32602,
                 message: format!("Failed to deserialize {}: {}", target, source),
             },
-            AppError::YubikeyUnavailable => JsonRpcErrorObject {
-                code: -32603,
-                message: error.to_string(),
-            },
         }
     }
 }
@@ -169,7 +167,9 @@ impl From<&SignerError> for JsonRpcErrorObject {
             SignerError::InvalidMnemonic => -32602,
             SignerError::KeyDerivationFailed => -32011,
             SignerError::InvalidKeyId(_) => -32602,
-            SignerError::DeviceNotConnected { .. } => DEVICE_NOT_CONNECTED_ERROR_CODE,
+            SignerError::NoDevices | SignerError::DeviceNotConnected { .. } => {
+                DEVICE_NOT_CONNECTED_ERROR_CODE
+            }
             SignerError::MultipleDevices { .. } => MULTIPLE_DEVICES_ERROR_CODE,
             SignerError::YubiKey(_) => -32603,
         };

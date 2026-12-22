@@ -4,15 +4,18 @@ use crate::yubikey_signer::secp256r1_key_bytes;
 use bip39::{Language, Mnemonic, MnemonicType, Seed};
 use serde_json::{to_value, Value};
 use signer_types::*;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use sui_keys::key_derive::derive_key_pair_from_path;
 use sui_types::crypto::SignatureScheme;
 use yubikey::piv::SlotId;
 use yubikey::{PinPolicy, TouchPolicy};
 
-pub(crate) fn process_call_command<R: BufRead>(
-    handlers: &mut [YubiKeyHandler],
+/// Answer the one request `buf_reader` holds on `out`. `open_devices` is only called once the
+/// request has been read, so that its failure is reported under the request's id.
+pub(crate) fn process_call_command<R: BufRead, W: Write>(
+    open_devices: impl FnOnce() -> Result<Vec<YubiKeyHandler>, AppError>,
     buf_reader: R,
+    out: &mut W,
 ) -> Result<(), AppError> {
     let JsonRpcRequest {
         jsonrpc: _,
@@ -26,29 +29,29 @@ pub(crate) fn process_call_command<R: BufRead>(
                 target: "JsonRpcRequest",
                 source: e,
             };
-            return_error((&app_err).into(), None);
+            return_error(out, (&app_err).into(), None);
             return Err(app_err);
         }
     };
 
     if method.is_empty() {
         let error = AppError::JsonRpcMethodRequired;
-        return_error((&error).into(), Some(id));
+        return_error(out, (&error).into(), Some(id));
         return Err(error);
     }
 
-    match handle_call(handlers, &method, params) {
+    match open_devices().and_then(|mut handlers| handle_call(&mut handlers, &method, params)) {
         Ok(result) => {
             let response = JsonRpcSuccess {
                 jsonrpc: "2.0".to_string(),
                 result: to_value(result)?,
                 id,
             };
-            println!("{}", serde_json::to_string(&response).unwrap());
+            writeln!(out, "{response}").expect("Failed to write response");
             Ok(())
         }
         Err(error) => {
-            return_error((&error).into(), Some(id));
+            return_error(out, (&error).into(), Some(id));
             Err(error)
         }
     }
@@ -199,13 +202,15 @@ fn read_json_line<R: BufRead>(mut buf_reader: R) -> Result<JsonRpcRequest, serde
     serde_json::from_str(&input)
 }
 
-pub(crate) fn return_error(error: JsonRpcErrorObject, id: Option<u64>) {
-    println!(
+fn return_error<W: Write>(out: &mut W, error: JsonRpcErrorObject, id: Option<u64>) {
+    writeln!(
+        out,
         "{}",
         JsonRpcFailure {
             jsonrpc: "2.0".to_string(),
             error,
             id,
         }
-    );
+    )
+    .expect("Failed to write response");
 }

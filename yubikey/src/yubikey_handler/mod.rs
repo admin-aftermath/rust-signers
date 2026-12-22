@@ -163,6 +163,9 @@ pub fn select_device(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    if handlers.is_empty() {
+        return Err(SignerError::NoDevices);
+    }
     match serial {
         Some(serial) => {
             let Some(index) = handlers
@@ -177,7 +180,6 @@ pub fn select_device(
             Ok(&mut handlers[index])
         }
         None => match handlers.len() {
-            0 => Err(SignerError::YubiKey(yubikey::Error::NotFound)),
             1 => Ok(&mut handlers[0]),
             _ => Err(SignerError::MultipleDevices {
                 connected: connected(),

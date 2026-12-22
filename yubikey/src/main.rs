@@ -3,17 +3,18 @@ mod jsonrpc;
 mod yubikey_handler;
 mod yubikey_signer;
 use crate::error::{AppError, SignerError};
-use crate::jsonrpc::return_error;
+use crate::jsonrpc::process_call_command;
 use crate::yubikey_handler::device::RealSmartCard;
 use crate::yubikey_handler::YubiKeyHandler;
 use crate::yubikey_signer::{Cli, Commands};
 use clap::Parser;
+use std::io::{stdin, stdout, BufReader};
 
 fn main() {
     let cli = Cli::parse();
     let is_jsonrpc_call = matches!(&cli.command, Commands::Call);
 
-    if let Err(error) = run(cli, is_jsonrpc_call) {
+    if let Err(error) = run(cli) {
         if !is_jsonrpc_call {
             eprintln!("{error:#}");
             std::process::exit(exit_code(error.exit_kind()));
@@ -21,23 +22,25 @@ fn main() {
     }
 }
 
-fn run(cli: Cli, is_jsonrpc_call: bool) -> Result<(), AppError> {
-    let handlers = match build_handlers(yubikey_signer::is_verbose(&cli)) {
-        Ok(d) => d,
-        Err(e) if is_jsonrpc_call => {
-            return_error((&AppError::YubikeyUnavailable).into(), None);
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    };
-    yubikey_signer::execute_with_devices(cli, handlers)
+fn run(cli: Cli) -> Result<(), AppError> {
+    let verbose = yubikey_signer::is_verbose(&cli);
+    if matches!(&cli.command, Commands::Call) {
+        // The devices are opened only once the request is read, so that failing to open any is
+        // reported under the request's id.
+        return process_call_command(
+            || build_handlers(verbose),
+            BufReader::new(stdin()),
+            &mut stdout(),
+        );
+    }
+    yubikey_signer::execute_with_devices(cli, build_handlers(verbose)?)
 }
 
 /// A handler for every connected YubiKey; none connected is an error.
 fn build_handlers(verbose: bool) -> Result<Vec<YubiKeyHandler>, AppError> {
     let devices = RealSmartCard::connected()?;
     if devices.is_empty() {
-        return Err(SignerError::YubiKey(yubikey::Error::NotFound).into());
+        return Err(SignerError::NoDevices.into());
     }
     Ok(devices
         .into_iter()
@@ -63,7 +66,9 @@ impl AppError {
             AppError::Signer(SignerError::InvalidSlotNumber) => ExitKind::Usage,
             AppError::Signer(SignerError::KeyAlreadyExists) => ExitKind::Usage,
             AppError::Signer(SignerError::AuthenticationFailed) => ExitKind::Permission,
-            AppError::Signer(SignerError::YubiKey(_)) => ExitKind::Unavailable,
+            AppError::Signer(SignerError::NoDevices | SignerError::YubiKey(_)) => {
+                ExitKind::Unavailable
+            }
             AppError::Signer(_) => ExitKind::Software,
             _ => ExitKind::Generic,
         }
