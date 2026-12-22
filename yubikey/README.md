@@ -107,7 +107,8 @@ serial number (printed on the device), so key ids take the form `<serial>:<slot>
 `12345678:1`:
 
 - `sui external-keys list-keys yubikey-signer` (the `keys` method) lists the keys of every
-  connected YubiKey, each under its `<serial>:<slot>` id.
+  connected YubiKey, each under its `<serial>:<slot>` id. Keys of a type Sui cannot use here
+  (anything but P-256) are left out.
 - Signing with a `<serial>:<slot>` key id uses that YubiKey, whichever others are connected. If it
   is not connected, or another program is using it, the signer fails with error code `-32014`. The
   same code is returned when no YubiKey is connected at all.
@@ -148,7 +149,7 @@ yubikey-signer import \
 
 ## Using a non-default pin
 
-By default, the signer will attempt to use pinentry to prompt for the pin, then fallback to the default pin for YubiKeys, which is "123456". Optionally, you can also set the `YUBIKEY_PIN` environment variable to the pin you have set on your YubiKey.
+By default, the signer will attempt to use pinentry to prompt for the pin, naming the YubiKey by its serial number, then fallback to the default pin for YubiKeys, which is "123456". Optionally, you can also set the `YUBIKEY_PIN` environment variable to the pin you have set on your YubiKey.
 
 ```bash
 YUBIKEY_PIN="your-pin-here" [sui command]

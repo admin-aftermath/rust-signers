@@ -215,7 +215,7 @@ impl YubiKeyHandler {
         // Let's print the address immediately to be helpful.
 
         let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_info.public_key)
-            .expect("ecdsa key expected");
+            .map_err(|_| SignerError::UnexpectedKeyType)?;
         let binding = vk.to_encoded_point(true);
         let pk_bytes = binding.as_bytes();
         if self.verbose {
@@ -263,7 +263,7 @@ impl YubiKeyHandler {
         }
 
         let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_info.public_key)
-            .expect("ecdsa key expected");
+            .map_err(|_| SignerError::UnexpectedKeyType)?;
         let binding = vk.to_encoded_point(true);
         let pk_bytes = binding.as_bytes();
         if self.verbose {
@@ -289,12 +289,28 @@ impl YubiKeyHandler {
         self.device.metadata(slot)
     }
 
+    /// Whether `slot` holds no key at all, so that a new one can go there without destroying
+    /// anything. A slot whose key this signer cannot use (RSA, P-384, Ed25519) is not empty.
+    ///
+    /// A card answers for an empty slot with an error status, which the `yubikey` crate reports as
+    /// [`yubikey::Error::GenericError`] along with every other status it has no name for. Failing
+    /// to reach the card, or firmware too old to say, is an error: the slot may well hold a key.
+    pub fn is_empty(&mut self, slot: SlotId) -> Result<bool, SignerError> {
+        use yubikey::Error::{GenericError, NotSupported, PcscError};
+
+        match self.device.metadata(slot) {
+            Err(SignerError::YubiKey(GenericError)) => Ok(true),
+            Err(e @ SignerError::YubiKey(NotSupported | PcscError { .. })) => Err(e),
+            Ok(_) | Err(_) => Ok(false),
+        }
+    }
+
     pub fn get_public_key(&mut self, slot: SlotId) -> Result<PublicKeyResponse, SignerError> {
         let metadata = self.device.metadata(slot)?;
         // Metadata now directly contains public key bytes (DeviceMetadata)
 
         let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&metadata.public_key)
-            .expect("ecdsa key expected");
+            .map_err(|_| SignerError::UnexpectedKeyType)?;
         let binding = vk.to_encoded_point(true);
         let pk_bytes = binding.as_bytes();
 
@@ -332,7 +348,7 @@ impl YubiKeyHandler {
         let metadata = self.device.metadata(slot)?;
 
         let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&metadata.public_key)
-            .expect("ecdsa key expected");
+            .map_err(|_| SignerError::UnexpectedKeyType)?;
         let binding = vk.to_encoded_point(true);
         let pk_bytes = binding.as_bytes();
 
@@ -354,22 +370,9 @@ impl YubiKeyHandler {
             eprintln!("[*] Please touch your yubikey....");
         }
 
-        let sig_bytes = self.device.sign_data(&sha_digest, algorithm, slot).unwrap();
-
-        let mut output = Vec::new();
-        if sig_bytes[3] == 33 {
-            if sig_bytes[4] != 0 {
-                panic!("Invalid form");
-            }
-            output.extend(&sig_bytes[5..(5 + 32)]);
-        } else if sig_bytes[3] == 32 {
-            output.extend(&sig_bytes[4..(4 + 32)]);
-        } else {
-            panic!("Invalid form");
-        }
-        output.extend(&sig_bytes[&sig_bytes.len() - 32..]);
-
-        let sig = p256::ecdsa::Signature::from_slice(&output).unwrap();
+        let sig_bytes = self.device.sign_data(&sha_digest, algorithm, slot)?;
+        let sig = p256::ecdsa::Signature::from_der(&sig_bytes)
+            .map_err(|_| SignerError::SignatureFailed)?;
         let normalized_sig = sig.normalize_s().unwrap_or(sig);
 
         let mut flag = vec![SignatureScheme::Secp256r1.flag()];

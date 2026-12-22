@@ -223,8 +223,8 @@ pub fn execute_with_devices(cli: Cli, mut handlers: Vec<YubiKeyHandler>) -> Resu
         Commands::Sign(sign_args) => {
             let data = &sign_args.data;
             let slot = parse_slot(&sign_args.slot)?;
-            let pin = resolve_pin(sign_args.pin.clone())?;
-            let _ = handler.sign_transaction(slot, data, &pin);
+            let pin = resolve_pin(sign_args.pin.clone(), handler.serial())?;
+            handler.sign_transaction(slot, data, &pin)?;
             Ok(())
         }
         Commands::Call | Commands::Devices => unreachable!("handled earlier"),
@@ -1059,5 +1059,189 @@ mod tests {
             message(&mut []),
             "No YubiKey is connected, or it is in use by another program"
         );
+    }
+
+    /// A mock YubiKey answering for its slots, by number, with `slots`; the rest are empty.
+    fn device_with_slots(
+        slots: impl Fn(&str) -> Option<Result<Vec<u8>, SignerError>> + Send + 'static,
+    ) -> MockSmartCard {
+        let mut device = MockSmartCard::new();
+        device.expect_metadata().returning(move |slot| {
+            slots(&crate::yubikey_handler::slot_number(slot))
+                .unwrap_or(Err(SignerError::YubiKey(yubikey::Error::GenericError)))
+                .map(|public_key| DeviceMetadata { public_key })
+        });
+        device
+    }
+
+    /// An uncompressed P-384 point, by its size: this signer cannot use one.
+    fn p384_key() -> Vec<u8> {
+        let mut key = vec![0x04];
+        key.extend([1; 96]);
+        key
+    }
+
+    #[test]
+    fn a_key_of_another_type_is_an_error_and_left_out_of_keys() {
+        let device = device_with_slots(|slot| match slot {
+            "1" => Some(Ok(p384_key())),
+            "2" => Some(Ok(VALID_PUBKEY.to_vec())),
+            _ => None,
+        });
+        let mut handler = YubiKeyHandler::new_with_device(Box::new(device), false);
+
+        let JsonRpcResult::KeysResponse(response) =
+            handle_request(&mut handler, "keys", json!(null)).unwrap()
+        else {
+            panic!("expected KeysResponse");
+        };
+        let key_ids: Vec<_> = response.keys.iter().map(|k| k.key_id.as_str()).collect();
+        assert_eq!(key_ids, ["2"]);
+
+        for (method, params) in [
+            ("public_key", json!({ "key_id": "1" })),
+            ("sign", json!({ "key_id": "1", "msg": "" })),
+        ] {
+            assert!(matches!(
+                handle_request(&mut handler, method, params),
+                Err(AppError::Signer(SignerError::UnexpectedKeyType))
+            ));
+        }
+    }
+
+    #[test]
+    fn create_key_passes_over_slots_it_cannot_read_a_key_from() {
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let filled = created.clone();
+        let mut device = device_with_slots(move |slot| match slot {
+            "1" => Some(Ok(p384_key())),
+            // An algorithm the `yubikey` crate does not know, such as Ed25519.
+            "2" => Some(Err(yubikey::Error::AlgorithmError.into())),
+            "3" if filled.load(std::sync::atomic::Ordering::SeqCst) => {
+                Some(Ok(VALID_PUBKEY.to_vec()))
+            }
+            _ => None,
+        });
+        device.expect_authenticate().returning(|_| Ok(()));
+        device
+            .expect_generate()
+            .with(
+                eq(SlotId::Retired(RetiredSlotId::R3)),
+                always(),
+                always(),
+                always(),
+            )
+            .times(1)
+            .returning(move |_, _, _, _| {
+                created.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(GeneratedKeyInfo {
+                    public_key: VALID_PUBKEY.to_vec(),
+                })
+            });
+
+        let mut handler = YubiKeyHandler::new_with_device(Box::new(device), false);
+        let params = json!({ "mode": "non-recoverable" });
+        let JsonRpcResult::CreateKeyResponse(key) =
+            handle_request(&mut handler, "create_key", params).unwrap()
+        else {
+            panic!("expected CreateKeyResponse");
+        };
+        assert_eq!(key.key_id, "3");
+    }
+
+    #[test]
+    fn create_key_does_not_guess_when_the_card_cannot_say_what_a_slot_holds() {
+        for error in [
+            yubikey::Error::PcscError { inner: None },
+            yubikey::Error::NotSupported,
+        ] {
+            // The mock panics if a key is generated.
+            let device = device_with_slots(move |_| Some(Err(error.into())));
+            let mut handler = YubiKeyHandler::new_with_device(Box::new(device), false);
+            let params = json!({ "mode": "non-recoverable" });
+            let result = handle_request(&mut handler, "create_key", params);
+            assert!(matches!(
+                result,
+                Err(AppError::Signer(SignerError::YubiKey(e))) if e == error
+            ));
+        }
+    }
+
+    /// A mock YubiKey with a usable key in slot 1 that answers `sign_data` with `signature`.
+    fn device_signing(signature: Result<Vec<u8>, ()>) -> MockSmartCard {
+        let mut device = device_with_slot_1();
+        device.expect_verify_pin().returning(|_| Ok(()));
+        device
+            .expect_sign_data()
+            .returning(move |_, _, _| signature.clone().map_err(|()| SignerError::SignatureFailed));
+        device
+    }
+
+    fn transaction() -> String {
+        let pt = ProgrammableTransaction {
+            inputs: vec![],
+            commands: vec![],
+        };
+        let gas_payment = vec![(
+            ObjectID::ZERO,
+            SequenceNumber::from_u64(1),
+            ObjectDigest::new([0; 32]),
+        )];
+        let tx_data = TransactionData::new_programmable(SuiAddress::ZERO, gas_payment, pt, 1000, 1);
+        Base64::encode(bcs::to_bytes(&tx_data).unwrap())
+    }
+
+    #[test]
+    fn a_failed_signature_is_answered_with_an_error() {
+        // The device refuses, or answers with something that is not an ECDSA signature.
+        for signature in [Err(()), Ok(vec![]), Ok(vec![0x30, 0x44, 0x02, 0x22, 0x01])] {
+            let device = device_signing(signature);
+            let handler = YubiKeyHandler::new_with_device(Box::new(device), false);
+            let request = json!({
+                "jsonrpc": "2.0",
+                "method": "sign",
+                "params": { "key_id": "1", "msg": transaction() },
+                "id": 7
+            });
+            let reply = call(|| Ok(vec![handler]), &request.to_string());
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["error"]["code"], -32007);
+        }
+    }
+
+    #[test]
+    fn a_signature_with_a_short_integer_is_accepted() {
+        // DER drops leading zeros, so about one signature in 256 has an `r` or `s` this short.
+        let mut signature = vec![0x30, 0x43, 0x02, 0x1f];
+        signature.extend([1; 31]);
+        signature.extend([0x02, 0x20]);
+        signature.extend([1; 32]);
+
+        let device = device_signing(Ok(signature));
+        let mut handler = YubiKeyHandler::new_with_device(Box::new(device), false);
+        let slot = SlotId::Retired(RetiredSlotId::R1);
+        let signature = handler
+            .sign_transaction(slot, &transaction(), "123456")
+            .unwrap();
+        // `flag || r || s || pk`, with `r` padded back to 32 bytes.
+        let signature = Base64::decode(&signature).unwrap();
+        assert_eq!(signature.len(), 1 + 64 + 33);
+        assert_eq!(signature[1..33], [&[0][..], &[1; 31]].concat());
+    }
+
+    #[test]
+    fn the_sign_command_reports_a_failure() {
+        let cli = Cli {
+            serial: None,
+            command: Commands::Sign(SignArgs {
+                data: transaction(),
+                pin: Some("123456".to_string()),
+                slot: "1".to_string(),
+            }),
+        };
+        assert!(matches!(
+            execute(cli, Box::new(device_signing(Err(())))),
+            Err(AppError::Signer(SignerError::SignatureFailed))
+        ));
     }
 }

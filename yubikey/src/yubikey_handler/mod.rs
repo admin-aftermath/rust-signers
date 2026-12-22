@@ -72,7 +72,19 @@ pub fn from_slot_input(input: u32) -> Result<RetiredSlotId, SignerError> {
     }
 }
 
-pub fn resolve_pin(explicit_pin: Option<String>) -> Result<String, SignerError> {
+/// What the PIN prompt asks for, naming the YubiKey since several may be connected.
+fn pin_prompt(serial: Option<u32>) -> String {
+    match serial {
+        Some(serial) => format!("Enter PIN for YubiKey {serial}"),
+        None => "Enter YubiKey PIN".to_string(),
+    }
+}
+
+/// The PIN to use for the YubiKey with this `serial`.
+pub fn resolve_pin(
+    explicit_pin: Option<String>,
+    serial: Option<u32>,
+) -> Result<String, SignerError> {
     if let Some(p) = explicit_pin {
         return Ok(p);
     }
@@ -89,11 +101,12 @@ pub fn resolve_pin(explicit_pin: Option<String>) -> Result<String, SignerError> 
             "pinentry-x11",    // Linux X11 fallback
         ];
 
+        let description = pin_prompt(serial);
         for binary in gui_binaries {
             if let Some(mut input) = pinentry::PassphraseInput::with_binary(binary) {
                 use secrecy::ExposeSecret;
                 let password = input
-                    .with_description("Enter YubiKey PIN")
+                    .with_description(&description)
                     .with_prompt("PIN:")
                     .interact();
 
@@ -210,7 +223,7 @@ pub mod tests {
     #[serial]
     fn test_resolve_pin_explicit() {
         reset_env();
-        let pin = resolve_pin(Some("123456".to_string())).unwrap();
+        let pin = resolve_pin(Some("123456".to_string()), None).unwrap();
         assert_eq!(pin, "123456");
     }
 
@@ -219,7 +232,7 @@ pub mod tests {
     fn test_resolve_pin_env() {
         reset_env();
         env::set_var("YUBIKEY_PIN", "env_pin");
-        let pin = resolve_pin(None).unwrap();
+        let pin = resolve_pin(None, None).unwrap();
         assert_eq!(pin, "env_pin");
     }
 
@@ -228,7 +241,7 @@ pub mod tests {
     fn test_resolve_pin_priority() {
         reset_env();
         env::set_var("YUBIKEY_PIN", "env_pin");
-        let pin = resolve_pin(Some("explicit_pin".to_string())).unwrap();
+        let pin = resolve_pin(Some("explicit_pin".to_string()), None).unwrap();
         assert_eq!(pin, "explicit_pin");
     }
 
@@ -253,8 +266,14 @@ pub mod tests {
     #[serial]
     fn test_resolve_pin_default() {
         reset_env();
-        let pin = resolve_pin(None).unwrap();
+        let pin = resolve_pin(None, None).unwrap();
         assert_eq!(pin, "123456");
+    }
+
+    #[test]
+    fn the_pin_prompt_names_the_device() {
+        assert!(pin_prompt(Some(12345678)).contains("12345678"));
+        assert_eq!(pin_prompt(None), "Enter YubiKey PIN");
     }
 
     // Valid P-256 public key (uncompressed)

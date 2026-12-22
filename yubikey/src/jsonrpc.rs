@@ -106,7 +106,7 @@ pub(crate) fn handle_request(
                 })?;
             let slot = KeyId::parse(&args.key_id)?.slot;
 
-            let pin = resolve_pin(None)?;
+            let pin = resolve_pin(None, handler.serial())?;
             let signature = handler.sign_transaction(slot, &args.msg, &pin)?;
 
             Ok(SignatureResponse { signature }.into())
@@ -151,7 +151,7 @@ pub(crate) fn handle_request(
             for i in 1..=20 {
                 if let Ok(slot_id) = from_slot_input(i) {
                     let slot = SlotId::Retired(slot_id);
-                    if handler.get_public_key(slot).is_err() {
+                    if handler.is_empty(slot)? {
                         return Ok(match args.mode {
                             ProvisionMode::MnemonicBacked => {
                                 let mnemonic =
